@@ -13,6 +13,12 @@ jukebox is an Android app for quickly and easily switching between firmware on t
 
 On your first switch, jukebox saves the setup already on the FM-1 as **Original setup**. When you switch records, jukebox verifies the outgoing backup before it writes, then reads the flash back to verify the new setup. A record's three-dot menu opens its backup history.
 
+<p align="center">
+  <a href="docs/images/jukebox-records.png"><img src="docs/images/jukebox-records.png" width="300" alt="jukebox on Android showing the active PERF-1 firmware and four saved records"></a>
+  <br>
+  <em>A device profile showing the active firmware and saved records.</em>
+</p>
+
 ## Library and firmware
 
 The library stores shared installers in `firmware/` and portable BIN and JSON backup pairs in `records/<device>/<record>/`. Use the online catalog, add FWSC installers to your local library, or import a full 1 MiB BIN from the file picker. See the [user guide](docs/usage.md) for recovery mode, firmware updates, and backup interoperability.
