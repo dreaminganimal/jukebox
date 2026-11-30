@@ -2,7 +2,7 @@
 
 ![The jukebox cabinet with a blue-label record on the turntable](docs/images/jukebox-cabinet.png)
 
-jukebox is an Android app for backing up and switching firmware on the **M-VAVE FM-1** over USB. A record is a named setup with its own history of full-flash backups.
+jukebox is an Android app for quickly and easily switching between firmware on the **M-VAVE FM-1** over USB. It creates "records" of your most recent firmware state that are always saved before flashing another firmware. When you switch back, your previous record automatically reloads all your presets, songs, and projects from earlier.
 
 ## Get started
 
