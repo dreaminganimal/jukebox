@@ -1,0 +1,17 @@
+The firmware label reader and its protocol tests are from Chris Johnson’s FM-1 Backup & Restore (MIT).
+The Android recovery USB adapter, Bulk-Only Transport, inquiry, NOR sample probe, and page-level flash protocol are adapted from Chris Johnson’s FM-1 Backup & Restore (MIT).
+https://github.com/workeffortwaste/fm1-backup-restore/tree/dd0630306e95758bc4cb56cbe6998682b82af26a
+
+jukebox uses the Android FM-1 Flasher MIT implementation of the package parser, USB MIDI connection, flash layout, checked write plan and readback writer.
+https://github.com/ekim-pl/android-fm1-flasher/tree/bfede50cfc9d7a848809980f5b300a465a04c364
+
+The embedded RAM loader and the reset routine are from Julius Vitkauskas's M-Flasher and m-bootloader projects. See the upstream component notices and MIT license. jukebox ships loader A.
+https://github.com/jvitkauskas/m-flasher/tree/8fbece7348d758ac284325eed455781675ac95ff
+
+AndroidX DocumentFile and the Kotlin standard library are available under the Apache License 2.0.
+https://developer.android.com/jetpack/androidx
+https://github.com/JetBrains/kotlin
+
+Firmware list: The Firmware Hub — https://thefirmwarehub.com
+CC BY 4.0, https://creativecommons.org/licenses/by/4.0/
+jukebox filters entries by device compatibility, groups versions and merges local packages. Each creator retains their firmware rights. Online packages are retrieved from their publishers.

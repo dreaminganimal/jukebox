@@ -1,0 +1,5 @@
+<resources>
+    <usb-device class="1" subclass="3" />
+    <!-- FM-1 recovery connection, also recognized by ChipDetector.supports. -->
+    <usb-device vendor-id="19530" product-id="32855" />
+</resources>

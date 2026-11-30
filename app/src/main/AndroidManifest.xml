@@ -1,0 +1,14 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+ <uses-permission android:name="android.permission.INTERNET"/>
+ <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+ <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+ <uses-permission android:name="android.permission.WAKE_LOCK"/>
+ <uses-feature android:name="android.hardware.usb.host"/>
+ <uses-feature android:name="android.software.midi"/>
+ <application android:label="jukebox" android:icon="@mipmap/jukebox" android:roundIcon="@mipmap/jukebox" android:theme="@style/JukeboxTheme" android:allowBackup="false" android:usesCleartextTraffic="false">
+ <service android:name=".TransferService" android:foregroundServiceType="dataSync" android:exported="false"/>
+ <activity android:name=".Jukebox" android:exported="true" android:configChanges="keyboardHidden|orientation|screenSize|uiMode" android:launchMode="singleTop">
+ <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+ <intent-filter><action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"/></intent-filter>
+ <meta-data android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" android:resource="@xml/devices"/>
+ </activity></application></manifest>

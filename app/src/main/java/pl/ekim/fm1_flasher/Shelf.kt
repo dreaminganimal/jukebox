@@ -1,0 +1,445 @@
+package pl.ekim.fm1_flasher
+
+import android.content.Context
+import android.net.Uri
+import androidx.documentfile.provider.DocumentFile
+import java.io.InputStream
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.util.UUID
+import org.json.JSONObject
+
+fun InputStream.bounded(limit: Int): ByteArray = use {
+    val out = java.io.ByteArrayOutputStream()
+    val block = ByteArray(16384)
+    while (true) {
+        val n = read(block)
+        if (n < 0) break
+        require(out.size() + n <= limit) { "File exceeds size limit" }
+        out.write(block, 0, n)
+    }
+    out.toByteArray()
+}
+
+fun validName(value: String): String =
+    value.trim().also {
+        require(
+            it.length in 1..90 &&
+                !it.startsWith('.') &&
+                it.none { c -> c.code < 32 || c in "/\\:*?\"<>|" }
+        ) {
+            "Choose a name of 1–90 characters without file separators."
+        }
+    }
+
+fun safeName(value: String) =
+    value.replace(Regex("""[^\p{L}\p{N} ._()+-]"""), "-").trim(' ', '.').take(88).ifBlank {
+        "firmware"
+    }
+
+data class Profile(val dir: DocumentFile, val chip: String)
+
+data class Record(val dir: DocumentFile, val id: String)
+
+data class Save(val file: DocumentFile, val info: JSONObject, val time: Long, val recognizedTitle: String? = null) {
+    val label
+        get() = recognizedTitle ?: info.optString("firmware name").ifBlank { info.optString("firmware") }
+}
+
+class Shelf(val ctx: Context, val root: DocumentFile) {
+    constructor(
+        ctx: Context,
+        uri: Uri,
+    ) : this(ctx, requireNotNull(DocumentFile.fromTreeUri(ctx, uri)))
+
+    init {
+        check(root.isDirectory && root.canWrite()) {
+            "Choose a writable jukebox folder in settings."
+        }
+    }
+
+    fun folder(parent: DocumentFile, name: String) =
+        (parent.findFile(name) ?: parent.createDirectory(validName(name)))?.takeIf {
+            it.isDirectory
+        } ?: error("Cannot open folder $name")
+
+    val firmware = folder(root, "firmware")
+    val devices = folder(root, "records")
+
+    fun bytes(doc: DocumentFile, limit: Int = FirmwarePackage.MAX_SIZE) =
+        requireNotNull(ctx.contentResolver.openInputStream(doc.uri)).bounded(limit)
+
+    fun json(doc: DocumentFile) = JSONObject(String(bytes(doc, 65536), Charsets.UTF_8))
+
+    fun put(parent: DocumentFile, name: String, data: ByteArray): DocumentFile {
+        check(parent.findFile(name) == null) { "File already exists: $name" }
+        val mime = if (name.endsWith(".json")) "application/json" else "application/octet-stream"
+        val doc = parent.createFile(mime, name) ?: error("Cannot create $name")
+        try {
+            if (doc.name != name)
+                check(parent.findFile(name) == null && doc.renameTo(name) && doc.name == name) {
+                    "Storage provider changed the filename"
+                }
+            ctx.contentResolver.openFileDescriptor(doc.uri, "rwt")!!.use { fd ->
+                val out = android.os.ParcelFileDescriptor.AutoCloseOutputStream(fd)
+                out.use {
+                    it.write(data)
+                    it.flush()
+                    fd.fileDescriptor.sync()
+                }
+            }
+            check(bytes(doc, data.size).contentEquals(data)) { "Saved file did not verify: $name" }
+            return doc
+        } catch (e: Exception) {
+            doc.delete()
+            throw e
+        }
+    }
+
+    private fun metadata(dir: DocumentFile, name: String, obj: JSONObject) =
+        put(dir, name, obj.toString(2).toByteArray())
+
+    private val usage = ctx.getSharedPreferences("profileUsage", 0)
+
+    fun selectProfile(p: Profile) {
+        val stamp = maxOf(System.currentTimeMillis(), usage.getLong("last", 0) + 1)
+        usage.edit().putLong("last", stamp).putLong(p.dir.uri.toString(), stamp).apply()
+    }
+
+    fun profiles() =
+        devices
+            .listFiles()
+            .filter { it.isDirectory }
+            .map { dir ->
+                Profile(
+                    dir,
+                    profileMetadata(dir)?.let { json(it).getString("chip") } ?: "unknown",
+                )
+            }
+            .sortedWith(compareByDescending<Profile> { usage.getLong(it.dir.uri.toString(), 0) }
+                .thenBy { it.dir.name?.lowercase() })
+
+    fun profile(name: String, chip: String): Profile {
+        require(chip in listOf("old", "new"))
+        val label = validName(name)
+        val existing = devices.findFile(label)
+        require(
+            existing == null || existing.isDirectory && existing.findFile("device.json") == null
+        ) {
+            "Device name already exists"
+        }
+        val dir = folder(devices, label)
+        metadata(dir, "device.json", JSONObject().put("chip", chip))
+        return Profile(dir, chip)
+    }
+
+    // Recover an interrupted metadata replacement. The old copy is removed only after promotion.
+    private fun profileMetadata(dir: DocumentFile): DocumentFile? {
+        val current = dir.findFile("device.json")
+        val old = dir.findFile(".jukebox-device-before.json")
+        if (current == null && old != null) {
+            check(old.renameTo("device.json")) { "Could not recover device settings." }
+            return old
+        }
+        return current
+    }
+
+    private fun checkDevice(p: Profile) {
+        require(devices.listFiles().any { it.isDirectory && it.uri == p.dir.uri }) { "Device folder changed. Open the list again." }
+    }
+
+    fun editProfile(p: Profile, name: String, chip: String): Profile {
+        checkDevice(p)
+        val label = validName(name)
+        require(chip in listOf("old","new"))
+        val previousUri = p.dir.uri.toString()
+        val previousName = requireNotNull(p.dir.name)
+        if (label != previousName) {
+            require(devices.listFiles().none { it.uri != p.dir.uri && it.name.equals(label,true) }) { "Device name already exists." }
+            check(p.dir.renameTo(label)) { "Could not rename the device folder." }
+        }
+        try {
+            if (chip != p.chip) {
+                val old = profileMetadata(p.dir)
+                val meta = old?.let(::json) ?: JSONObject()
+                val staged = metadata(p.dir, ".jukebox-device-${UUID.randomUUID()}.json",meta.put("chip",chip))
+                try {
+                    p.dir.findFile(".jukebox-device-before.json")?.let { check(it.delete()) }
+                    check(old == null || old.renameTo(".jukebox-device-before.json")) { "Could not update device settings." }
+                    if (!staged.renameTo("device.json")) {
+                        profileMetadata(p.dir)
+                        error("Could not save the selected chip.")
+                    }
+                    old?.delete()
+                } finally {
+                    if (staged.name != "device.json") staged.delete()
+                }
+            }
+            val nextUri = p.dir.uri.toString()
+            if (previousUri != nextUri) {
+                usage.edit().putLong(nextUri, usage.getLong(previousUri, 0)).remove(previousUri).apply()
+            }
+            return Profile(p.dir,chip)
+        } catch (e: Exception) {
+            if (previousName != label) p.dir.renameTo(previousName)
+            throw e
+        }
+    }
+
+    fun deleteProfile(p: Profile) {
+        checkDevice(p)
+        val uid = p.dir.findFile("unit.json")?.let { json(it).optString("unit id") }
+        val key = p.dir.uri.toString()
+        check(p.dir.delete()) { "Could not completely delete the device folder." }
+        usage.edit().remove(key).apply()
+        if (!uid.isNullOrBlank()) {
+            val sessions = ctx.getSharedPreferences("sessions",0)
+            val editor = sessions.edit()
+            sessions.all.keys.filter { it.startsWith("$uid.") }.forEach { editor.remove(it) }
+            editor.apply()
+        }
+    }
+
+    fun boundUid(profile: Profile) = profile.dir.findFile("unit.json")?.let { json(it).getString("unit id") }
+
+    fun profileFor(info: DeviceDiagnostics): Profile? {
+        val uid = requireNotNull(info.uid)
+        val matches = profiles().filter { boundUid(it) == uid }
+        check(matches.size <= 1) { "Multiple profiles are paired with this unit." }
+        return matches.singleOrNull()
+    }
+
+    fun bind(profile: Profile, info: DeviceDiagnostics) {
+        val uid = requireNotNull(info.uid) { "The loader could not read the unit ID." }
+        check(profile.chip == ChipDetector.classify(info.flashId).name.lowercase()) {
+            "The chip differs from the selected profile."
+        }
+        val known = profile.dir.findFile("unit.json")
+        if (known != null)
+            check(json(known).getString("unit id") == uid) {
+                "This FM-1 belongs to another profile."
+            }
+        else {
+            check(
+                profiles().none { p ->
+                    p.dir.findFile("unit.json")?.let { json(it).optString("unit id") } == uid
+                }
+            ) {
+                "This FM-1 is already paired with another profile."
+            }
+            metadata(profile.dir, "unit.json", JSONObject().put("unit id", uid))
+        }
+    }
+
+    fun records(profile: Profile) =
+        profile.dir
+            .listFiles()
+            .filter { it.isDirectory }
+            .map { dir ->
+                val id =
+                    dir.findFile("record.json")?.let { json(it).getString("id") }
+                        ?: UUID.randomUUID().toString().also {
+                            metadata(dir, "record.json", JSONObject().put("id", it))
+                        }
+                Record(dir, id)
+            }
+            .also { list ->
+                check(list.distinctBy { it.id }.size == list.size) {
+                    "Duplicate record IDs. Move the duplicate folder outside this device."
+                }
+            }
+            .sortedBy { it.dir.name?.lowercase() }
+
+    fun recordListing(p: Profile, connected: FirmwareIdentity?, recoveryHash: String? = null): Pair<String?, List<Pair<Record, Save?>>> {
+        val uid = p.dir.findFile("unit.json")?.let { json(it).getString("unit id") }
+        val sessions = ctx.getSharedPreferences("sessions", 0)
+        val current = sessions.getString("$uid.active", null)?.takeIf {
+            connected != null && !sessions.contains("$uid.pending") &&
+                connected.matchesProduct(sessions.getString("$uid.product", null))
+        }
+        val labels = PackageLabels()
+        val entries = records(p).map { it to history(it).firstOrNull()?.let(labels::recognize) }
+        val active = if (recoveryHash == null) current else
+            recoveryMatch(entries, recoveryHash, uid, sessions.getString("$uid.active", null))?.first?.id
+        return active to entries.sortedWith(compareByDescending<Pair<Record, Save?>> { it.first.id == active }
+            .thenByDescending { sessions.getLong("$uid.used.${it.first.id}", it.second?.time ?: 0L) })
+    }
+
+    internal fun recoveryMatch(
+        entries: List<Pair<Record, Save?>>, hash: String, uid: String?, last: String?,
+    ): Pair<Record, Save>? {
+        if (uid == null) return null
+        val matches = entries.mapNotNull { (record, save) ->
+            if (save != null && save.info.optString("sha256").equals(hash, true) &&
+                save.info.optString("unit id") == uid && runCatching { readSave(save) }.isSuccess)
+                record to save else null
+        }
+        return matches.singleOrNull() ?: matches.firstOrNull { it.first.id == last }
+    }
+
+    fun create(profile: Profile, name: String): Record {
+        val label = validName(name)
+        require(profile.dir.findFile(label) == null) { "A record with this name already exists." }
+        val dir = folder(profile.dir, label)
+        val id = UUID.randomUUID().toString()
+        metadata(dir, "record.json", JSONObject().put("id", id))
+        return Record(dir, id)
+    }
+
+    // One index per library read, so newly added and removed packages are reflected on reopening.
+    inner class PackageLabels {
+        private val catalog = Catalog(this@Shelf)
+        private val products = mutableMapOf<Pair<Int, String>, String>()
+        private val byChip = mutableMapOf<Int, Map<String, Pair<String, String>>>()
+
+        private fun index(key: Int): Map<String, Pair<String, String>> {
+            val known = ctx.getSharedPreferences("packages", 0)
+            val labels = mutableMapOf<String, Pair<String, String>>()
+            val hashes = mutableMapOf<String, String>()
+            for (file in firmware.listFiles().sortedBy { it.name }) {
+                val name = file.name ?: continue
+                if (!name.endsWith(".fwsc", true)) continue
+                runCatching {
+                    val pkg = FirmwarePackage.inspect(bytes(file))
+                    val code = appFingerprint(pkg.flashImage, key)
+                    val previous = hashes.putIfAbsent(code, pkg.sha256)
+                    if (previous == null) {
+                        val meta = known.getString(pkg.sha256, null)?.let(::JSONObject)
+                        val family = meta?.optString("name").orEmpty()
+                        val title = if (family.isBlank()) name.dropLast(5)
+                            else "$family ${meta?.optString("version").orEmpty()}".trim()
+                        products[key to code] = pkg.identity.toString()
+                        labels[code] = title to family
+                    } else if (previous != pkg.sha256) {
+                        // Distinct packages may share application code but bundle different resources.
+                        products.remove(key to code)
+                        labels.remove(code)
+                    }
+                }
+            }
+            return labels
+        }
+
+        fun match(fingerprint: String, key: Int) = byChip.getOrPut(key) { index(key) }[fingerprint]
+
+        fun product(fingerprint: String, key: Int): String? {
+            match(fingerprint, key)
+            return products[key to fingerprint]
+        }
+
+        fun recognize(save: Save): Save {
+            if (!save.label.matches(Regex("FM-1_[0-9]+"))) return save
+            val title = runCatching {
+                val key = save.info.getString("chip key").removePrefix("0x").toInt(16)
+                val labels = byChip.getOrPut(key) { index(key) }
+                if (labels.isEmpty()) return@runCatching null
+                labels[appFingerprint(readSave(save), key)]?.first
+            }.getOrNull() ?: catalog.titleForProduct(save.info.optString("product").ifBlank { save.label }) ?: return save
+            return save.copy(recognizedTitle = title)
+        }
+    }
+
+    fun history(r: Record): List<Save> {
+        val files = r.dir.listFiles().associateBy { it.name }
+        return files.values
+            .filter { it.name?.endsWith(".bin", true) == true }
+            .mapNotNull { bin ->
+                val side =
+                    files[bin.name!!.substringBeforeLast('.') + ".json"] ?: return@mapNotNull null
+                val j = json(side)
+                val time =
+                    j.optLong("captured", 0).takeIf { it > 0 }
+                        ?: runCatching {
+                                java.time.LocalDateTime.parse(
+                                        j.getString("saved"),
+                                        DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"),
+                                    )
+                                    .atZone(java.time.ZoneId.systemDefault())
+                                    .toInstant()
+                                    .toEpochMilli()
+                            }
+                            .getOrDefault(bin.lastModified())
+                Save(bin, j, time)
+            }
+            .sortedByDescending { it.time }
+    }
+
+    fun save(
+        record: Record,
+        image: ByteArray,
+        info: DeviceDiagnostics,
+        title: String,
+        product: String,
+        family: String,
+        liveLabel: String? = null,
+    ): Save {
+        require(image.size == FlashLayout.SIZE)
+        val digest = platformSha256(image)
+        // Unreadable history must never keep the new verified snapshot from being saved.
+        val previous = runCatching { history(record).firstOrNull() }.getOrNull()
+        val now = ZonedDateTime.now()
+        val timestampedName =
+            safeName(title) +
+                "_" +
+                now.format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HHmmss-SSSxx"))
+        var stem = timestampedName
+        var suffix = 2
+        while (record.dir.findFile("$stem.bin") != null || record.dir.findFile("$stem.json") != null) {
+            stem = "$timestampedName-${suffix++}"
+        }
+        val j =
+            JSONObject()
+                .put("model", "FM-1")
+                .put("firmware", product)
+                .put("firmware name", title)
+                .put("editorFirmwareLabel", liveLabel)
+                .put(
+                    "bootloader",
+                    FlashLayout.analyze(image, info.chipKey).bootloader ?: "stock or unknown",
+                )
+                .put("product", product)
+                .put(
+                    "app",
+                    if (runCatching { FlashLayout.checkApp(image, info.chipKey) }.isSuccess) "OK"
+                    else "unknown",
+                )
+                .put("chip key", "0x%04X".format(info.chipKey))
+                .put("flash", "0x%06X".format(info.flashId))
+                .put("unit id", info.uid)
+                .put("loader", info.loader)
+                .put("sha256", digest)
+                .put("saved", now.format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")))
+                .put("captured", now.toInstant().toEpochMilli())
+                .put("tool", "jukebox ${BuildConfig.VERSION_NAME}")
+                .put("family", family)
+        val bin = put(record.dir, "$stem.bin", image)
+        try {
+            metadata(record.dir, "$stem.json", j)
+        } catch (e: Exception) {
+            bin.delete()
+            throw e
+        }
+        // Both new files have been flushed and read back by put() before retiring the old pair.
+        if (previous != null && info.uid != null &&
+            previous.info.optString("unit id").equals(info.uid, true) &&
+            previous.info.optString("sha256").equals(digest, true)) {
+            val oldSide = previous.file.name?.let { record.dir.findFile(it.substringBeforeLast('.') + ".json") }
+            if (oldSide != null && runCatching { readSave(previous).contentEquals(image) }.getOrDefault(false)) {
+                check(previous.file.delete() && oldSide.delete()) {
+                    "New backup saved and verified. Could not remove the previous duplicate."
+                }
+            }
+        }
+        return Save(bin, j, j.getLong("captured"))
+    }
+
+    fun readSave(save: Save): ByteArray =
+        bytes(save.file, FlashLayout.SIZE).also {
+            require(
+                it.size == FlashLayout.SIZE &&
+                    platformSha256(it).equals(save.info.getString("sha256"), true)
+            ) {
+                "Backup checksum mismatch"
+            }
+        }
+}

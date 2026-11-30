@@ -1,0 +1,30 @@
+# jukebox
+
+jukebox is an Android app for backing up and switching firmware on the **M-VAVE FM-1** over USB. A record is a named setup with its own history of full-flash backups.
+
+## Get started
+
+1. Get the APK from [Releases](../../releases).
+2. On an Android 13 or newer phone with USB host and MIDI support, connect one FM-1 with a data-capable USB cable.
+3. Choose or create a library folder such as `Downloads/jukebox`.
+4. Create a device profile, select its flash chip generation, and tap **+ new record** to browse the catalog or import a file.
+
+On your first switch, jukebox saves the setup already on the FM-1 as **Original setup**. When you switch records, jukebox verifies the outgoing backup before it writes, then reads the flash back to verify the new setup. A record's three-dot menu opens its backup history.
+
+## Library and firmware
+
+The library stores shared installers in `firmware/` and portable BIN and JSON backup pairs in `records/<device>/<record>/`. Use the online catalog, add FWSC installers to your local library, or import a full 1 MiB BIN from the file picker. See the [user guide](docs/usage.md) for recovery mode, firmware updates, and backup interoperability.
+
+## Build from source
+
+Use JDK 17, Android SDK Platform 35, and Android SDK Build Tools 35.0.0.
+
+```sh
+./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+```
+
+For the optional firmware fixture tests, run `python3 tools/test-fixtures.py fixtures` and set `JUKEBOX_FIXTURES` to that directory. The script fetches the published fixtures and checks their SHA-256 digests.
+
+## Credits
+
+jukebox draws on Chris Johnson's FM-1 Backup & Restore, ekim-pl's Android FM-1 Flasher, Julius Vitkauskas's M-Flasher and m-bootloader, and The Firmware Hub's catalog. The [third-party notices](notices/) identify the upstream revisions and license texts.

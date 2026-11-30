@@ -1,0 +1,21 @@
+<resources>
+    <style name="JukeboxTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:colorAccent">#F3BF78</item>
+        <item name="android:alertDialogTheme">@style/JukeboxDialog</item>
+        <item name="android:windowBackground">#593A2A</item>
+        <item name="android:statusBarColor">#593A2A</item>
+        <item name="android:navigationBarColor">#503428</item>
+        <item name="android:navigationBarDividerColor">#503428</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:colorControlHighlight">#448F633F</item>
+    </style>
+    <style name="JukeboxDialog" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorBackground">#80583E</item>
+        <item name="android:colorBackgroundFloating">#80583E</item>
+        <item name="android:textColorPrimary">#FFEFD1</item>
+        <item name="android:textColorSecondary">#FFEFD1</item>
+        <item name="android:colorAccent">#FFEFD1</item>
+    </style>
+</resources>
