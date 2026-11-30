@@ -2,6 +2,10 @@ package pl.ekim.fm1_flasher
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.BitmapFactory
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import android.os.SystemClock
 import org.junit.Assert.*
 import org.junit.Test
@@ -97,4 +101,51 @@ class DiscSessionTest {
         assertEquals(waiting.getPixel(5, 20), playing.getPixel(5, 20))
         assertNotEquals(waiting.getPixel(242, 117), playing.getPixel(242, 117))
     }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun discClipsHaveNoTopSeamAtFractionalWidths() {
+        val context = RuntimeEnvironment.getApplication() as android.content.Context
+        fun asset(name: String) = context.assets.open("cabinet/$name.png")
+            .use { BitmapFactory.decodeStream(it) }!!
+        val base = asset("empty")
+        val crop = Rect(83, 22, 352, 148)
+        for (width in listOf(393, 411)) {
+            val height = width * 150 / 390
+            val scale = height / 150f
+            val left = (width - 390 * scale) / 2
+            val screen = RectF(left, 0f, left + 390 * scale, height.toFloat())
+            val motion = CabinetMotion(RecordColor.BLUE)
+            motion.connected(SystemClock.uptimeMillis())
+            val view = CabinetView(context, motion)
+            view.layout(0, 0, width, height)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(CabinetClip.LIGHTS_ON.duration))
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+            val row = (crop.top * scale).toInt()
+            for (clip in listOf(CabinetClip.LOAD, CabinetClip.SPIN, CabinetClip.UNLOAD)) {
+                if (clip == CabinetClip.UNLOAD) motion.backupVerified(SystemClock.uptimeMillis(), backup)
+                for (index in 0 until clip.count) {
+                    if (index in listOf(0, 4, 8, 11, 12, 23, 24, 35)) {
+                        val slot = index % 12
+                        val x = slot % 4 * crop.width()
+                        val y = slot / 4 * crop.height()
+                        val tile = Rect(x, y, x + crop.width(), y + crop.height())
+                        val atlas = asset("blue-${clip.name.lowercase()}-${index / 12}")
+                        val flattened = base.copy(Bitmap.Config.ARGB_8888, true)
+                        Canvas(flattened).drawBitmap(atlas, tile, crop, null)
+                        val expected = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                        Canvas(expected).drawBitmap(flattened, null, screen, paint)
+                        val actual = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                        view.draw(Canvas(actual))
+                        val expectedRows = IntArray(width * 4)
+                        val actualRows = IntArray(width * 4)
+                        expected.getPixels(expectedRows, 0, width, 0, row - 1, width, 4)
+                        actual.getPixels(actualRows, 0, width, 0, row - 1, width, 4)
+                        assertArrayEquals("width=$width, clip=$clip, frame=$index", expectedRows, actualRows)
+                    }
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(clip.frameMillis))
+                }
+            }
+        }
+    }
+
 }

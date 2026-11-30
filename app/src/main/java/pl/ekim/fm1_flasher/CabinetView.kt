@@ -21,7 +21,9 @@ internal class CabinetView(
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val source = Rect()
     private val dest = RectF()
-    private val cropped = RectF()
+    private val composite by lazy { Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888) }
+    private val compositeCanvas by lazy { Canvas(composite) }
+    private val fullFrame = Rect(0, 0, WIDTH, HEIGHT)
     private val frameCrop by lazy {
         val (x, y, width, height) = resources.assets.open("cabinet/disc-crop.txt")
             .bufferedReader().use { it.readText() }.trim().split(" ").map(String::toInt)
@@ -41,34 +43,33 @@ internal class CabinetView(
         val left = (width - scale * WIDTH) / 2
         dest.set(left, 0f, left + scale * WIDTH, scale * HEIGHT)
 
-        when (frame.clip) {
-            CabinetClip.WAITING -> canvas.drawBitmap(image("waiting"), null, dest, paint)
-            CabinetClip.EMPTY -> canvas.drawBitmap(image("empty"), null, dest, paint)
+        val bitmap = when (frame.clip) {
+            CabinetClip.WAITING -> image("waiting")
+            CabinetClip.EMPTY -> image("empty")
             CabinetClip.LIGHTS_ON, CabinetClip.LIGHTS_OUT -> {
                 val name = if (frame.clip == CabinetClip.LIGHTS_ON) "lights-on" else "lights-out"
-                drawFrame(canvas, name, frame.index, WIDTH, HEIGHT, dest)
+                composeFrame(name, frame.index, fullFrame)
             }
             CabinetClip.LOAD, CabinetClip.SPIN, CabinetClip.UNLOAD -> {
-                canvas.drawBitmap(image("empty"), null, dest, paint)
-                val bounds = frameCrop
-                cropped.set(
-                    left + bounds.left * scale, bounds.top * scale,
-                    left + bounds.right * scale, bounds.bottom * scale,
-                )
+                compositeCanvas.drawBitmap(image("empty"), null, fullFrame, null)
                 val name = "${checkNotNull(frame.color).name.lowercase()}-${frame.clip.name.lowercase()}"
-                // Both axes use the same scale as the cabinet so the sprite joins it.
-                drawFrame(canvas, name, frame.index, bounds.width(), bounds.height(), cropped)
+                composeFrame(name, frame.index, frameCrop)
             }
         }
+        canvas.drawBitmap(bitmap, null, dest, paint)
         if (moving && isShown && windowVisibility == VISIBLE) postInvalidateDelayed(30)
     }
 
-    private fun drawFrame(canvas: Canvas, name: String, frame: Int, w: Int, h: Int, target: RectF) {
+    private fun composeFrame(name: String, frame: Int, target: Rect): Bitmap {
         val slot = frame % FRAMES_PER_PAGE
+        val w = target.width()
+        val h = target.height()
         val x = slot % COLUMNS * w
         val y = slot / COLUMNS * h
         source.set(x, y, x + w, y + h)
-        canvas.drawBitmap(image("$name-${frame / FRAMES_PER_PAGE}"), source, target, paint)
+        // Copy the tile at native size before filtering the complete cabinet image.
+        compositeCanvas.drawBitmap(image("$name-${frame / FRAMES_PER_PAGE}"), source, target, null)
+        return composite
     }
 
     private fun image(name: String): Bitmap = cache.get(name) ?: resources.assets
