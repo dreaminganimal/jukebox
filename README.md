@@ -1,4 +1,6 @@
-# jukebox
+<h1><img src="docs/images/jukebox-icon.png" width="42" height="42" alt=""> jukebox</h1>
+
+![The jukebox cabinet with a blue-label record on the turntable](docs/images/jukebox-cabinet.png)
 
 jukebox is an Android app for backing up and switching firmware on the **M-VAVE FM-1** over USB. A record is a named setup with its own history of full-flash backups.
 
