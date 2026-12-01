@@ -6,6 +6,8 @@ jukebox uses the Android FM-1 Flasher MIT implementation of the package parser, 
 https://github.com/ekim-pl/android-fm1-flasher/tree/bfede50cfc9d7a848809980f5b300a465a04c364
 
 The embedded RAM loader and the reset routine are from Julius Vitkauskas's M-Flasher and m-bootloader projects. See the upstream component notices and MIT license. jukebox ships loader A.
+The optional FM-1 bootloader installer bundles m-bootloader v2.4 under the MIT license.
+https://github.com/jvitkauskas/m-bootloader/releases/tag/v2.4
 https://github.com/jvitkauskas/m-flasher/tree/8fbece7348d758ac284325eed455781675ac95ff
 
 AndroidX DocumentFile and the Kotlin standard library are available under the Apache License 2.0.

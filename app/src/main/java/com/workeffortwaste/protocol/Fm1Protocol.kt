@@ -129,6 +129,13 @@ class Fm1Protocol(private val transport: ScsiTransport) {
         eraseAt(address)
     }
 
+    /** Reserved for the session-bound bootloader installation plan. */
+    internal fun eraseBootSector(address: Long) {
+        require(address in 0L..(FlashRestore.PROTECTED_SIZE - FlashRestore.SECTOR_SIZE).toLong() &&
+            address % FlashRestore.SECTOR_SIZE == 0L) { "Bootloader erase is outside the boot area." }
+        eraseAt(address)
+    }
+
     private fun eraseAt(address: Long) {
         response(0xfb01, ByteBuffer.allocate(4).putInt(address.toInt()).array())
     }
@@ -144,6 +151,15 @@ class Fm1Protocol(private val transport: ScsiTransport) {
                     (FlashRestore.FLASH_SIZE - bytes.size).toLong()
         )
         require(address % FlashRestore.PAGE_SIZE + bytes.size <= FlashRestore.PAGE_SIZE)
+        programAt(address, bytes)
+    }
+
+    /** Reserved for the session-bound bootloader installation plan. */
+    internal fun writeBootPage(address: Long, bytes: ByteArray) {
+        require(bytes.size in 1..FlashRestore.PAGE_SIZE &&
+            address in 0L..(FlashRestore.PROTECTED_SIZE - bytes.size).toLong() &&
+            address % FlashRestore.PAGE_SIZE + bytes.size <= FlashRestore.PAGE_SIZE
+        ) { "Bootloader page write is outside the boot area or crosses a page boundary." }
         programAt(address, bytes)
     }
 

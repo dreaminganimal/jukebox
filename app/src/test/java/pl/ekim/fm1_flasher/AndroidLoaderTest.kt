@@ -14,8 +14,11 @@ class AndroidLoaderTest {
         val rom: Boolean,
         val lostJump: Boolean = false,
         val invalidSample: Boolean = false,
+        val memory: ByteArray? = null,
     ) : ScsiTransport, Closeable {
         val queries = mutableListOf<Int>()
+        val erased = mutableListOf<Int>()
+        val programmed = mutableListOf<Int>()
         var uidByte: Byte = 1
         var closed = false
 
@@ -51,13 +54,61 @@ class AndroidLoaderTest {
                 0xFD05 -> {
                     assertEquals(256, inputLength)
                     if (invalidSample) return ByteArray(0)
+                    val address = java.nio.ByteBuffer.wrap(cdb, 2, 4).int
+                    if (memory != null) return memory.copyOfRange(address, address + inputLength)
                 }
-                0xFC09 -> Unit
+                0xFB01 -> {
+                    val address = java.nio.ByteBuffer.wrap(cdb, 2, 4).int
+                    erased += address
+                    requireNotNull(memory).fill(-1, address, address + FlashLayout.SECTOR)
+                }
+                0xFB04 -> {
+                    val address = java.nio.ByteBuffer.wrap(cdb, 2, 4).int
+                    programmed += address
+                    output.copyInto(requireNotNull(memory), address)
+                }
+                0xFC09 -> {
+                    val encryptedKey = ChipDetector.scramble(Protocol.little(0x980F, 2))
+                    data[7] = encryptedKey[0]
+                    data[6] = encryptedKey[1]
+                }
                 0xFC42 -> data[2] = uidByte
                 else -> error("Unexpected opcode $op")
             }
             return data
         }
+    }
+
+    @Test
+    fun authorizedBootloaderInstallReachesUsbWriterAndPreservesApplicationFlash() {
+        val dir = System.getenv("JUKEBOX_FIXTURES")
+        org.junit.Assume.assumeNotNull(dir)
+        val stock = FirmwarePackage.inspect(File(dir, "stock.fwsc").readBytes())
+        val before = ByteArray(FlashLayout.SIZE) { -1 }.also { stock.flashImage.copyInto(it) }
+        val memory = before.copyOf()
+        val bus = Session(false, memory = memory)
+        val flash = UsbBootConnection(bus, 12)
+        flash.verifyLoader()
+        val info = requireNotNull(flash.diagnostics)
+        assertThrows(IllegalStateException::class.java) { flash.eraseSector(0) }
+        val firmware = File(dir, "Felucca.fwsc").readBytes()
+        val normal = FlashWritePlan.create(
+            FlashOperation.FRESH, before, info, firmware, FirmwarePackage.sha256(firmware),
+        )
+        flash.authorize(normal)
+        assertThrows(IllegalArgumentException::class.java) { flash.eraseSector(0) }
+        assertThrows(IllegalArgumentException::class.java) { flash.programSector(0, ByteArray(4096)) }
+        assertTrue(bus.erased.isEmpty() && bus.programmed.isEmpty())
+        val boot = File("src/main/assets/fm1-uboot-2.4.boot").readBytes()
+        val plan = FlashWritePlan.create(FlashOperation.MBOOT, before, info, boot, BootloaderOffer.HASH)
+        flash.authorize(plan)
+        assertThrows(IllegalArgumentException::class.java) { flash.eraseSector(FlashLayout.BOOT_END) }
+        DeviceToolsWriter.apply(flash, info, before, plan)
+        assertEquals(plan.changedSectors, bus.erased)
+        assertTrue(bus.programmed.isNotEmpty())
+        assertTrue(bus.programmed.all { it in 0 until FlashLayout.BOOT_END })
+        assertArrayEquals(plan.targetImage(), memory)
+        flash.close()
     }
 
     @Test

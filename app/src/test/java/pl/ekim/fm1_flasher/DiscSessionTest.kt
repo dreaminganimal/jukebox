@@ -108,28 +108,33 @@ class DiscSessionTest {
         fun asset(name: String) = context.assets.open("cabinet/$name.png")
             .use { BitmapFactory.decodeStream(it) }!!
         val base = asset("empty")
-        val crop = Rect(83, 22, 352, 148)
-        for (width in listOf(393, 411)) {
-            val height = width * 150 / 390
-            val scale = height / 150f
-            val left = (width - 390 * scale) / 2
-            val screen = RectF(left, 0f, left + 390 * scale, height.toFloat())
+        assertEquals(780, base.width)
+        assertEquals(300, base.height)
+        for (width in listOf(393, 411, 1080)) {
+            val height = width * base.height / base.width
+            val scale = height / base.height.toFloat()
+            val left = (width - base.width * scale) / 2
+            val screen = RectF(left, 0f, left + base.width * scale, height.toFloat())
             val motion = CabinetMotion(RecordColor.BLUE)
             motion.connected(SystemClock.uptimeMillis())
             val view = CabinetView(context, motion)
             view.layout(0, 0, width, height)
             ShadowSystemClock.advanceBy(Duration.ofMillis(CabinetClip.LIGHTS_ON.duration))
             val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-            val row = (crop.top * scale).toInt()
             for (clip in listOf(CabinetClip.LOAD, CabinetClip.SPIN, CabinetClip.UNLOAD)) {
+                val action = clip.name.lowercase()
+                val (cx, cy, cw, ch) = context.assets.open("cabinet/$action-crop.txt")
+                    .bufferedReader().use { it.readText() }.trim().split(" ").map(String::toInt)
+                val crop = Rect(cx, cy, cx + cw, cy + ch)
+                val row = (crop.top * scale).toInt()
                 if (clip == CabinetClip.UNLOAD) motion.backupVerified(SystemClock.uptimeMillis(), backup)
                 for (index in 0 until clip.count) {
-                    if (index in listOf(0, 4, 8, 11, 12, 23, 24, 35)) {
-                        val slot = index % 12
-                        val x = slot % 4 * crop.width()
-                        val y = slot / 4 * crop.height()
+                    if (index in listOf(0, 5, 6, 11, 12, 23, 24, 35)) {
+                        val slot = index % 6
+                        val x = slot % 3 * crop.width()
+                        val y = slot / 3 * crop.height()
                         val tile = Rect(x, y, x + crop.width(), y + crop.height())
-                        val atlas = asset("blue-${clip.name.lowercase()}-${index / 12}")
+                        val atlas = asset("blue-$action-${index / 6}")
                         val flattened = base.copy(Bitmap.Config.ARGB_8888, true)
                         Canvas(flattened).drawBitmap(atlas, tile, crop, null)
                         val expected = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)

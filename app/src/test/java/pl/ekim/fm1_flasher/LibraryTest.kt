@@ -39,25 +39,66 @@ class LibraryTest {
     }
 
     @Test
-    fun timedRecoveryWaitHandlesAutomaticManualEarlyEntryAndCancellation() {
+    fun recoveryWaitIsQuietForFiveSecondsAndThenRequiresProceed() {
         val wait = RecoveryWait()
         var now = 0L
-        val displayed = mutableListOf<Long>()
-        assertNull(wait.awaitAutomatic<String>({ null }, { now }, { now += it }, displayed::add))
-        assertEquals(20000L, now)
-        assertEquals((20L downTo 1L).toList(), displayed.distinct())
-        assertEquals(RecoveryPhase.MANUAL, wait.phase)
-        val early = RecoveryWait()
-        early.awaitAutomatic<String>({ null }, { 0L }, { early.manual = true }) {}
-        assertTrue(early.usedManual)
-        early.cancel()
-        assertThrows(java.util.concurrent.CancellationException::class.java) { early.finishWait() }
+        assertNull(wait.awaitAutomatic<String>({ null }, { now }, {
+            assertEquals(RecoveryPhase.AUTOMATIC, wait.phase)
+            now += it
+        }))
+        assertEquals(5000L, now)
+        assertFalse(wait.usedManual)
+        var attempts = 0
+        var pauses = 0
+        val prompts = mutableListOf<Boolean>()
+        val device = wait.awaitManual({
+            (++attempts).takeIf { it == 2 }?.let { "FM-1" }
+        }, pause = {
+            if (++pauses == 200 || pauses == 201) wait.proceed()
+            if (pauses < 200) assertEquals(0, attempts)
+        }, prompt = prompts::add)
+        assertEquals("FM-1", device)
+        assertEquals(listOf(false, true), prompts)
+        assertTrue(wait.usedManual)
+        wait.cancel()
+        assertThrows(java.util.concurrent.CancellationException::class.java) { wait.finishWait() }
         val automatic = RecoveryWait()
-        assertEquals("attached", automatic.awaitAutomatic({ "attached" }, { 0L }, {}) {})
+        assertEquals("attached", automatic.awaitAutomatic({ "attached" }, { 0L }, {}))
         automatic.finishWait()
         automatic.cancel()
         automatic.checkCancelled()
         assertFalse(automatic.usedManual)
+    }
+
+    @Test
+    fun catalogUsesVerifiedHubPackageWhenGithubIsMissingOrUnavailable() {
+        val fixtures = System.getenv("JUKEBOX_FIXTURES")
+        org.junit.Assume.assumeNotNull(fixtures)
+        val data = File(fixtures, "Felucca.fwsc").readBytes()
+        val pkg = FirmwarePackage.inspect(data)
+        val store = library()
+        val catalog = Catalog(store) {
+            """{"firmwares":[{"name":"Felucca","version":"1.8.4","product":"${pkg.identity}","sha256":"${pkg.sha256}","repo":"hugelton/Felucca","pkg":"fw/felucca.fwsc","site":"https://example.com/felucca","chip":"new"}]}""".toByteArray()
+        }
+        val release = catalog.list("new").single()
+        assertTrue(release.canInstall)
+        assertEquals("https://example.com/felucca", release.website)
+        assertEquals("https://thefirmwarehub.com/fw/felucca.fwsc", release.hubUrl)
+        val github = "https://api.github.com/repos/hugelton/Felucca/releases/assets/42"
+        val attempts = mutableListOf<String>()
+        assertArrayEquals(data, catalog.prepare(release.copy(url = github)) {
+            attempts += it
+            if (it == github) throw java.io.IOException("Missing GitHub asset")
+            data
+        })
+        assertEquals(listOf(github, release.hubUrl), attempts)
+        assertThrows(IllegalArgumentException::class.java) {
+            catalog.prepare(release) { data.copyOf().also { it[0] = it[0].inc() } }
+        }
+        assertArrayEquals(data, catalog.prepare(release) {
+            assertEquals(release.hubUrl, it)
+            data
+        })
     }
 
     @Test
@@ -155,6 +196,9 @@ class LibraryTest {
         val offline = Catalog(store) { error("offline") }
         assertEquals("OFFWORLD 0.5.0", offline.titleForProduct("FM-1_575000500"))
         assertNull(offline.titleForProduct("FM-1_575"))
+        assertEquals("Niagara Drift", offline.nameForProduct("FM-1_8000301"))
+        assertEquals("Firmware 1", titleWithoutVersion("Firmware 1 v2.0.1-beta"))
+        assertEquals("Felucca 2", suggestRecordName("Felucca") { it == "Felucca" })
         val pink = store.profile("pink", "new")
         val record = store.create(pink, "original")
         val info = DeviceDiagnostics(0xB36014, 0x980F, FlashLayout.SIZE, "123456789abcdef0")
@@ -431,7 +475,7 @@ class LibraryTest {
         assertArrayEquals(initial, memory)
         changeSecondRead = false
         beforeErase = {
-            val original = store.records(pink).single { it.dir.name == "Original setup" }
+            val original = store.records(pink).single { it.dir.name == "Editor label" }
             assertArrayEquals(initial, store.readSave(store.history(original).single()))
             assertEquals(
                 TransferMilestone.BackupVerified(OutgoingBackup("0011223344556677", platformSha256(initial))),
@@ -445,7 +489,7 @@ class LibraryTest {
         ) {}
         assertEquals(TransferMilestone.FlashVerified(packageInfo.identity.toString()), milestones.last())
         val records = store.records(pink)
-        val original = records.single { it.dir.name == "Original setup" }
+        val original = records.single { it.dir.name == "Editor label" }
         val live = records.single { it.dir.name == "Live set" }
         val earliest = store.history(live).single()
         val fromFactory = store.history(original).single()
@@ -517,10 +561,10 @@ class LibraryTest {
     }
 
     @Test
-    fun productOffersTwoActionsAndPreviousVersionsReturnToTheSameFirmware() {
+    fun productOffersOneWebsiteBetweenCreateAndPreviousVersions() {
         val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
         val activity = controller.get()
-        val latest = Release("After Images", "3.10", "current", "FM-1_123", "new")
+        val latest = Release("After Images", "3.10", "current", "FM-1_123", "new", website = "https://example.com/after-images")
         val old = latest.copy(version = "3.9", hash = "older")
         Jukebox::class.java.getDeclaredMethod("versions", String::class.java, List::class.java, Record::class.java)
             .apply { isAccessible = true }.invoke(activity, latest.name, listOf(latest, old), null)
@@ -530,11 +574,15 @@ class LibraryTest {
             else -> emptyList()
         }
         fun actions() = buttons(activity.window.decorView).filter { it.text !in listOf("back", "settings") }
-        assertEquals(listOf("create record", "previous versions"), actions().map { it.text.toString() })
+        assertEquals(listOf("create record", "visit website", "previous versions"), actions().map { it.text.toString() })
+        actions()[1].performClick()
+        val website = org.robolectric.Shadows.shadowOf(activity).nextStartedActivity
+        assertEquals(android.content.Intent.ACTION_VIEW, website.action)
+        assertEquals(latest.website, website.data.toString())
         actions().last().performClick()
         assertEquals(listOf("3.9  ·  online"), actions().map { it.text.toString() })
         activity.onBackPressed()
-        assertEquals(listOf("create record", "previous versions"), actions().map { it.text.toString() })
+        assertEquals(listOf("create record", "visit website", "previous versions"), actions().map { it.text.toString() })
         controller.pause().stop().destroy()
     }
 
@@ -575,4 +623,250 @@ class LibraryTest {
         assertNotNull(find(root, "choose folder"))
         controller.pause().stop().destroy()
     }
+
+    @Test
+    fun optionalBootloaderIsSavedAndVerifiedBeforeFirmwareWrite() {
+        val fixture = System.getenv("JUKEBOX_FIXTURES")
+        org.junit.Assume.assumeTrue(fixture != null)
+        val stock = FirmwarePackage.inspect(File(fixture, "stock.fwsc").readBytes())
+        val custom = File(fixture, "Felucca.fwsc").readBytes()
+        val pkg = FirmwarePackage.inspect(custom)
+        val initial = ByteArray(FlashLayout.SIZE) { -1 }.also { stock.flashImage.copyInto(it) }
+        assertTrue(BootloaderOffer.eligible(initial, 0x856014))
+        assertTrue(BootloaderOffer.eligible(initial, 0xB36014))
+        assertFalse(BootloaderOffer.eligible(initial, 0))
+        assertFalse(BootloaderOffer.eligible(initial.copyOf().also { it[0xA0] = it[0xA0].inc() }, 0x856014))
+        val release = Release("Felucca", "1.8.4", pkg.sha256, pkg.identity.toString(), "new")
+        val choices = BootloaderChoice.entries + BootloaderChoice.INSTALL
+        for ((index, choice) in choices.withIndex()) {
+            val restartFails = index == choices.lastIndex
+            val store = library()
+            val profile = store.profile("white", "new")
+            val uid = "001122334455667$index"
+            val memory = initial.copyOf()
+            var checkpoint = false
+            var bootErases = 0
+            var offered = 0
+            val flash = object : RecordFlash {
+                override val flashId = 0xB36014L
+                override val chipKey = 0x980F
+                override val diagnostics = DeviceDiagnostics(flashId, chipKey, FlashLayout.SIZE, uid)
+                override fun read(address: Int, length: Int) = memory.copyOfRange(address, address + length)
+                override fun eraseSector(address: Int) {
+                    val outgoing = store.records(profile).single { it.dir.name == "M-VAVE stock" }
+                    assertArrayEquals(initial, store.readSave(store.history(outgoing).last()))
+                    if (address < FlashLayout.BOOT_END) {
+                        assertEquals(BootloaderChoice.INSTALL, choice)
+                        assertFalse(checkpoint)
+                        bootErases++
+                    } else if (choice == BootloaderChoice.INSTALL) assertTrue(checkpoint)
+                    memory.fill(-1, address, address + FlashLayout.SECTOR)
+                }
+                override fun programSector(address: Int, data: ByteArray) { data.copyInto(memory, address) }
+                override fun authorize(plan: FlashWritePlan) {}
+                override fun restart() {}
+            }
+            fun perform(name: String) {
+                switchConnected(
+                    store, profile, stock.identity, Target(release = release, newName = name), custom, flash,
+                    chooseBootloader = { offered++; choice },
+                    restartAfterBootloader = {
+                        assertTrue(bootErases > 0)
+                        assertArrayEquals(initial.copyOfRange(FlashLayout.BOOT_END, initial.size),
+                            memory.copyOfRange(FlashLayout.BOOT_END, memory.size))
+                        assertTrue(FlashLayout.analyze(memory, flash.chipKey).bootloader!!.contains("2.4"))
+                        check(!restartFails) { "Simulated startup timeout" }
+                        checkpoint = true
+                        flash
+                    },
+                ) {}
+            }
+            if (restartFails) {
+                val failure = assertThrows(IllegalStateException::class.java) { perform("new record") }
+                assertTrue(failure.message!!.contains("original full backup is saved"))
+                assertEquals(listOf("M-VAVE stock"), store.records(profile).map { it.dir.name })
+                assertArrayEquals(initial.copyOfRange(FlashLayout.BOOT_END, initial.size),
+                    memory.copyOfRange(FlashLayout.BOOT_END, memory.size))
+                continue
+            }
+            perform("new record")
+            assertEquals(1, offered)
+            assertEquals(choice == BootloaderChoice.INSTALL, checkpoint)
+            assertEquals(choice != BootloaderChoice.INSTALL, BootloaderOffer.eligible(memory, flash.flashId))
+            val neverAsk = store.ctx.getSharedPreferences("bootloader-offers", 0).getBoolean(uid, false)
+            assertEquals(choice == BootloaderChoice.IGNORE_ALWAYS, neverAsk)
+        }
+    }
+
+
+    @Test
+    fun officialV16BootAreaAcceptsBundledBootloaderOnBothKnownChips() {
+        val fixture = System.getenv("JUKEBOX_FIXTURES")
+        org.junit.Assume.assumeTrue(fixture != null)
+        val file = File(fixture, "stock016.fwsc")
+        org.junit.Assume.assumeTrue(file.isFile)
+        val stock = FirmwarePackage.parse(
+            file.readBytes(), "d017fb65e70aca97ee29d944470c3515a74581df5c0576bf70de917c7b2b61d5", "FM-1_016",
+        )
+        val before = ByteArray(FlashLayout.SIZE) { -1 }.also { stock.flashImage.copyInto(it) }
+        val boot = library().ctx.assets.open(BootloaderOffer.ASSET).use { it.readBytes() }
+        for (chip in listOf(0x856014L, 0xB36014L)) {
+            assertTrue(BootloaderOffer.eligible(before, chip))
+            val info = DeviceDiagnostics(chip, 0x980F, FlashLayout.SIZE, "0011223344556677")
+            val target = FlashWritePlan.create(FlashOperation.MBOOT, before, info, boot, BootloaderOffer.HASH)
+                .targetImage()
+            assertFalse(BootloaderOffer.eligible(target, chip))
+            assertArrayEquals(before.copyOfRange(FlashLayout.BOOT_END, before.size),
+                target.copyOfRange(FlashLayout.BOOT_END, target.size))
+        }
+    }
+
+
+    @Test
+    fun backupOnlyVerifiesAndSavesChangesWithoutAuthorizingFlashWrites() {
+        val fixture = System.getenv("JUKEBOX_FIXTURES")
+        org.junit.Assume.assumeTrue(fixture != null)
+        val stock = FirmwarePackage.inspect(File(fixture, "stock.fwsc").readBytes())
+        val initial = ByteArray(FlashLayout.SIZE) { -1 }.also { stock.flashImage.copyInto(it) }
+        val store = library()
+        val profile = store.profile("pink", "new")
+        val record = store.create(profile, "M-VAVE stock")
+        val info = DeviceDiagnostics(0xB36014L, 0x980F, FlashLayout.SIZE, "0011223344556677")
+        val uid = requireNotNull(info.uid)
+        store.bind(profile, info)
+        store.save(record, initial, info, "M-VAVE stock 015", stock.identity.toString(), "M-VAVE stock")
+        store.ctx.getSharedPreferences("sessions", 0).edit()
+            .putString("$uid.active", record.id)
+            .putString("$uid.product", stock.identity.toString())
+            .putString("$uid.code", appFingerprint(initial, info.chipKey))
+            .commit()
+
+        val memory = initial.copyOf().also { it[0xea000] = 72 }
+        var restarts = 0
+        var reads = 0
+        val flash = object : RecordFlash {
+            override val flashId = info.flashId
+            override val chipKey = info.chipKey
+            override val diagnostics = info
+            override fun read(address: Int, length: Int) =
+                memory.copyOfRange(address, address + length).also { reads += length }
+            override fun eraseSector(address: Int) = error("Backup must not erase flash")
+            override fun programSector(address: Int, data: ByteArray) = error("Backup must not program flash")
+            override fun authorize(plan: FlashWritePlan) = error("Backup must not authorize a write plan")
+            override fun restart() { restarts++ }
+        }
+        val milestones = mutableListOf<TransferMilestone>()
+        repeat(2) {
+            backupConnected(store, profile, stock.identity, record, flash, milestone = milestones::add) {}
+            assertEquals(2, store.history(record).size)
+            assertArrayEquals(memory, store.readSave(store.history(record).first()))
+        }
+        assertEquals(2, restarts)
+        assertEquals(4 * FlashLayout.SIZE, reads)
+        assertEquals(List(2) { TransferMilestone.BackupOnlySaved(stock.identity.toString()) }, milestones)
+    }
+
+    @Test
+    fun recordConfirmationsHavePlainNamesAndRequireProceed() {
+        val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
+        val activity = controller.get()
+        val store = library()
+        val record = store.create(store.profile("white", "new"), "Niagara Drift")
+        val confirm = Jukebox::class.java.getDeclaredMethod(
+            "confirmRecordAction", Record::class.java, Boolean::class.javaPrimitiveType, Function0::class.java,
+        ).apply { isAccessible = true }
+        var proceeded = 0
+        val proceed: () -> Unit = { proceeded++ }
+        for (active in listOf(true, false)) {
+            confirm.invoke(activity, record, active, proceed)
+            val dialog = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+            assertEquals(if (active) "Backup Niagara Drift?" else "Load Niagara Drift?",
+                org.robolectric.Shadows.shadowOf(dialog).title.toString())
+            val positive = dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+            val negative = dialog.getButton(android.app.AlertDialog.BUTTON_NEGATIVE)
+            assertEquals("proceed", positive.text.toString())
+            assertEquals("cancel", negative.text.toString())
+            if (active) negative.performClick() else positive.performClick()
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        }
+        assertEquals(1, proceeded)
+        controller.pause().stop().destroy()
+    }
+
+
+    @Test
+    fun standaloneBootloaderInstallCreatesNamedBackupAndPreservesFirmware() {
+        val fixture = System.getenv("JUKEBOX_FIXTURES")
+        org.junit.Assume.assumeNotNull(fixture)
+        val stock = FirmwarePackage.inspect(File(fixture, "stock.fwsc").readBytes())
+        val before = ByteArray(FlashLayout.SIZE) { -1 }.also { stock.flashImage.copyInto(it) }
+        val memory = before.copyOf()
+        val store = library()
+        val profile = store.profile("white", "new")
+        val info = DeviceDiagnostics(0xB36014L, 0x980F, FlashLayout.SIZE, "0011223344556677")
+        val uid = requireNotNull(info.uid)
+        store.ctx.getSharedPreferences("bootloader-offers", 0).edit().putBoolean(uid, true).commit()
+        var restarts = 0
+        var erases = 0
+        val flash = object : RecordFlash {
+            override val flashId = info.flashId
+            override val chipKey = info.chipKey
+            override val diagnostics = info
+            override fun read(address: Int, length: Int) = memory.copyOfRange(address, address + length)
+            override fun authorize(plan: FlashWritePlan) {
+                assertEquals(FlashOperation.MBOOT, plan.operation)
+                assertArrayEquals(before, store.readSave(store.history(store.records(profile).single()).single()))
+            }
+            override fun eraseSector(address: Int) {
+                assertTrue(address < FlashLayout.BOOT_END)
+                memory.fill(-1, address, address + FlashLayout.SECTOR)
+                erases++
+            }
+            override fun programSector(address: Int, data: ByteArray) { data.copyInto(memory, address) }
+            override fun restart() { restarts++ }
+        }
+        val milestones = mutableListOf<TransferMilestone>()
+        installBootloaderConnected(
+            store, profile, stock.identity, flash, liveLabel = "Niagara Drift 0.3.1",
+            milestone = milestones::add,
+        ) {}
+        val record = store.records(profile).single()
+        assertEquals("Niagara Drift", record.dir.name)
+        assertEquals(record.id, store.recordListing(profile, stock.identity).first)
+        assertArrayEquals(before, store.readSave(store.history(record).single()))
+        assertArrayEquals(before.copyOfRange(FlashLayout.BOOT_END, before.size),
+            memory.copyOfRange(FlashLayout.BOOT_END, memory.size))
+        assertTrue(FlashLayout.analyze(memory, info.chipKey).bootloader!!.contains("2.4"))
+        assertEquals(listOf(TransferMilestone.BootloaderOnlyVerified(stock.identity.toString())), milestones)
+        assertEquals(1, restarts)
+        val beforeRetry = erases
+        val failure = assertThrows(IllegalStateException::class.java) {
+            installBootloaderConnected(store, profile, stock.identity, flash) {}
+        }
+        assertTrue(failure.message!!.contains("already installed"))
+        assertEquals(beforeRetry, erases)
+    }
+
+    @Test
+    fun settingsShowsVersionAndBootloaderActionWithoutAConnectedDevice() {
+        val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
+        val activity = controller.get()
+        fun textViews(v: android.view.View): List<android.widget.TextView> = when (v) {
+            is android.widget.TextView -> listOf(v)
+            is android.view.ViewGroup -> (0 until v.childCount).flatMap { textViews(v.getChildAt(it)) }
+            else -> emptyList()
+        }
+        fun views() = textViews(activity.window.decorView)
+        views().single { it.text == "settings" }.performClick()
+        val screen = views()
+        val labels = screen.map { it.text.toString() }
+        assertEquals(labels.indexOf("USB diagnostics") + 1, labels.indexOf("install m-bootloader"))
+        assertEquals(labels.indexOf("open-source notices") + 1, labels.indexOf("jukebox v1.2"))
+        screen.single { it.text == "install m-bootloader" }.performClick()
+        val dialog = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        val message = dialog.findViewById<android.widget.TextView>(android.R.id.message).text.toString()
+        assertEquals("Connect an FM-1 and select a device profile, then try again.", message)
+        controller.pause().stop().destroy()
+    }
+
 }

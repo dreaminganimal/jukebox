@@ -34,7 +34,9 @@ private constructor(
     fun targetImage() = bytes.copyOf()
 
     fun checkSector(address: Int) {
-        require(address % FlashLayout.SECTOR == 0 && address in changedSectors)
+        require(address % FlashLayout.SECTOR == 0 && address in changedSectors) {
+            "Flash sector 0x${address.toString(16)} is outside the authorized changes."
+        }
         require(
             when (operation) {
                 FlashOperation.MBOOT,

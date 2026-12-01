@@ -15,10 +15,10 @@ internal object DeviceToolsWriter {
             info == plan.diagnostics &&
                 flash.flashId == info.flashId &&
                 flash.chipKey == info.chipKey
-        )
-        require(FirmwarePackage.sha256(before) == plan.beforeHash)
+        ) { "The connected FM-1 does not match the flash write plan." }
+        require(FirmwarePackage.sha256(before) == plan.beforeHash) { "The verified backup does not match the flash write plan." }
         val target = plan.targetImage()
-        require(FirmwarePackage.sha256(target) == plan.targetHash)
+        require(FirmwarePackage.sha256(target) == plan.targetHash) { "The expected flash image changed before writing." }
         plan.changedSectors.forEach(plan::checkSector)
         validate()
         check(Recovery.readAll(flash) {}.contentEquals(before)) { "Flash changed after preview" }

@@ -24,10 +24,14 @@ internal class CabinetView(
     private val composite by lazy { Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888) }
     private val compositeCanvas by lazy { Canvas(composite) }
     private val fullFrame = Rect(0, 0, WIDTH, HEIGHT)
-    private val frameCrop by lazy {
-        val (x, y, width, height) = resources.assets.open("cabinet/disc-crop.txt")
+    private val loadCrop by lazy { crop("load") }
+    private val spinCrop by lazy { crop("spin") }
+    private val unloadCrop by lazy { crop("unload") }
+
+    private fun crop(name: String): Rect {
+        val (x, y, width, height) = resources.assets.open("cabinet/$name-crop.txt")
             .bufferedReader().use { it.readText() }.trim().split(" ").map(String::toInt)
-        Rect(x, y, x + width, y + height)
+        return Rect(x, y, x + width, y + height)
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -47,13 +51,19 @@ internal class CabinetView(
             CabinetClip.WAITING -> image("waiting")
             CabinetClip.EMPTY -> image("empty")
             CabinetClip.LIGHTS_ON, CabinetClip.LIGHTS_OUT -> {
+                compositeCanvas.drawBitmap(image("empty"), null, fullFrame, null)
                 val name = if (frame.clip == CabinetClip.LIGHTS_ON) "lights-on" else "lights-out"
                 composeFrame(name, frame.index, fullFrame)
             }
             CabinetClip.LOAD, CabinetClip.SPIN, CabinetClip.UNLOAD -> {
                 compositeCanvas.drawBitmap(image("empty"), null, fullFrame, null)
                 val name = "${checkNotNull(frame.color).name.lowercase()}-${frame.clip.name.lowercase()}"
-                composeFrame(name, frame.index, frameCrop)
+                val crop = when (frame.clip) {
+                    CabinetClip.LOAD -> loadCrop
+                    CabinetClip.UNLOAD -> unloadCrop
+                    else -> spinCrop
+                }
+                composeFrame(name, frame.index, crop)
             }
         }
         canvas.drawBitmap(bitmap, null, dest, paint)
@@ -77,11 +87,11 @@ internal class CabinetView(
         .also { cache.put(name, it) }
 
     private companion object {
-        const val WIDTH = 390
-        const val HEIGHT = 150
-        const val COLUMNS = 4
-        const val FRAMES_PER_PAGE = 12
-        val cache = object : LruCache<String, Bitmap>(12 * 1024 * 1024) {
+        const val WIDTH = 780
+        const val HEIGHT = 300
+        const val COLUMNS = 3
+        const val FRAMES_PER_PAGE = 6
+        val cache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
             override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
         }
     }

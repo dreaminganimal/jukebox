@@ -10,7 +10,7 @@ Tap your device profile or **+ new device**, enter a name, and select the old Pu
 
 ## Manual download mode
 
-A record switch waits up to 20 seconds for the normal MIDI reboot and shows a countdown, **enter manually**, and **cancel**. Manual waiting keeps the selected profile and target until a matching recovery device appears or you cancel. On an FM-1 with m-bootloader, hold REC while powering on. A different unit prompts you to reconnect the selected one. Pairing an unbound profile after a manual transition requires confirmation.
+A record switch waits up to five seconds for the FM-1 to enter download mode automatically. If the manual prompt appears, put the FM-1 in download mode and tap **proceed**, or tap **cancel** to stop. The manual prompt stays open until you choose. On an FM-1 with m-bootloader, hold REC while powering on. A different unit prompts you to reconnect the selected one. Pairing an unbound profile after a manual transition requires confirmation.
 
 When one instrument is already attached in download mode, jukebox automatically starts a temporary RAM loader and reads flash to verify the FM-1, its chip, and its physical UID. The usual device picker opens, with the paired profile marked **connected**. Tap it to see its records. For a new unit, pair a compatible unbound profile or create one. Opening the library writes no device flash. A verified full-image match to a record's latest backup can show **on device**. The recovery library keeps its verified USB connection open. Selecting a target rechecks the attachment and reads the physical UID on that same connection and takes the usual double-read backup before writing. Firmware-only operations still require a supported flash layout and bootloader.
 
@@ -36,12 +36,18 @@ Device and record creation appear first. Profiles follow in last-selected order.
 
 ## Switching records
 
-- **+ new record** opens the online/offline catalog. Choose a firmware, version, and record name. The first switch automatically captures what was already installed as **Original setup**.
+- **+ new record** opens the online/offline catalog. Choose a firmware, version, and record name. The first switch automatically captures the existing setup under the detected firmware name when available. **visit website** opens the firmware project site.
 - **+ new record → from file** opens the Android file picker. Select an FM-1 FWSC to install and cache in the shared firmware folder, or a full 1 MiB BIN to import a saved setup from any unit. The BIN needs no JSON sidecar. jukebox backs up the selected physical unit, keeps its bootloader and factory sector, preserves declared pairing and calibration areas, and stores the verified installed image under the destination record. If the incoming layout cannot retain an existing pairing or calibration area, the import stops before writing.
-- Tap a record to load its latest complete backup. Every outgoing capture gets a new timestamp. After verifying the new BIN and JSON, jukebox removes the preceding backup pair in that record if it belongs to the same unit and its full image is byte-identical. A single changed byte keeps both snapshots. A different application fingerprint is captured separately if the instrument was reflashed elsewhere.
+- Tap a record, then **proceed**, to load its latest complete backup. For the record marked **on device**, **proceed** saves a verified backup and restarts into the same firmware without writing flash. Every outgoing capture gets a new timestamp. After verifying the new BIN and JSON, jukebox removes the preceding backup pair in that record if it belongs to the same unit and its full image is byte-identical. A single changed byte keeps both snapshots. A different application fingerprint is captured separately if the instrument was reflashed elsewhere.
 - **⋯ → backup history** loads a particular saved state. **rename** renames the folder. **delete record** confirms before deleting the record directory and its contents.
 - **⋯ → update firmware** on the current record selects a release from the same known family. The flasher requires a matching recognized storage map and retains bytes outside the application region. Project interpretation after boot depends on the target firmware.
 - A new record starts from the package with omitted firmware-owned storage initialized to the erased state. The write excludes the bootloader and factory sector, and retains recognized pairing and calibration regions at matching locations. A record restore likewise keeps the instrument's current bootloader and factory sector.
+
+## Optional m-bootloader installation
+
+After connecting an FM-1 and selecting its profile, open **settings → install m-bootloader**. Confirm the named device to save a verified full backup, install the bundled m-bootloader 2.4, verify it, and restart into the existing firmware. The standalone installer is offered for recognized stock V15 or V16 bootloaders on the supported FM-1 chips. A unit that already has m-bootloader skips installation.
+
+During a firmware switch, jukebox may also offer m-bootloader on an eligible stock unit. **ignore** skips the offer once. **ignore always** suppresses future offers for that physical FM-1. Keep the device powered and connected while a bootloader write is in progress.
 
 ## Storage and interoperability
 
@@ -62,7 +68,7 @@ The BIN is raw flash in device order. Keep it alongside the matching JSON when c
 
 The app discovers moved record folders and manually added packages on opening the corresponding library. Keep **record.json** when renaming or moving a record. A file's recorded device identity still applies after moving it. Removing a record leaves all shared firmware in place.
 
-The Firmware Hub catalog refreshes daily or when refresh is tapped. Packages come from their publishers and are checked against the release digest. For indexed GitHub release assets, **previous versions** finds matching filenames with published SHA-256 digests. History and offline duplicates are grouped by package hash. Some builds are distributed through maker-specific installers. These can be imported by placing a standalone .fwsc in the firmware folder. An unknown chip-support label requires explicit selection. Without a network connection, downloaded packages and existing records work locally.
+The Firmware Hub catalog refreshes daily or when refresh is tapped. Jukebox checks packages against the release digest. If the GitHub asset is missing or unavailable, jukebox tries the Hub’s direct package for the exact version. For indexed GitHub release assets, **previous versions** finds matching filenames with published SHA-256 digests. History and offline duplicates are grouped by package hash. Some builds are distributed through maker-specific installers. These can be imported by placing a standalone .fwsc in the firmware folder. An unknown chip-support label requires explicit selection. Without a network connection, downloaded packages and existing records work locally.
 
 ## Transfer behavior
 
@@ -78,7 +84,7 @@ Use JDK 17, Android SDK Platform 35 and Build Tools 35.0.0. Open this directory 
 ./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 ```
 
-The two optional published-firmware fixture tests use the directory named by JUKEBOX_FIXTURES. Run the included fixture script to fetch and checksum the stock V15 and Felucca 1.8.4 packages, then set that variable to its output folder. The delivered build was tested with those fixtures. No user flash images or firmware packages are bundled.
+The optional published-firmware fixture tests use the directory named by `JUKEBOX_FIXTURES`. The included fixture script fetches and checksums stock V15, stock V16, and Felucca 1.8.4. jukebox bundles m-bootloader 2.4 and a temporary RAM loader. User flash images and full firmware packages are fetched or imported separately.
 
 The Android activity is in Jukebox.kt. Shelf.kt manages portable files, Catalog.kt handles discovery and caching, Switch.kt owns transfer state, and the remaining engine files implement the protocol and flash verification. Upstream source revision references and license texts are in [notices/](../notices/).
 

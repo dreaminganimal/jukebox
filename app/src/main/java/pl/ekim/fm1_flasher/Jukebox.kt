@@ -290,12 +290,18 @@ class Jukebox : Activity() {
             val phase = wait.phase
             if (page != "progress" || progressPhase != phase) {
                 progressPhase = phase
-                base("progress", "switching records")
+                base("progress", Transfer.action.title)
                 progressLabel = text("")
                 body.addView(progressLabel)
-                if (phase == RecoveryPhase.COUNTDOWN) action("enter manually") { wait.manual = true }
+                if (phase == RecoveryPhase.MANUAL) action("proceed") { wait.proceed() }
                 if (phase == RecoveryPhase.PAIR) action("pair and continue") { wait.paired = true }
-                if (phase != RecoveryPhase.NONE) action("cancel") { wait.cancel() }
+                if (phase == RecoveryPhase.BOOTLOADER) {
+                    action("install") { wait.chooseBootloader(BootloaderChoice.INSTALL) }
+                    action("ignore") { wait.chooseBootloader(BootloaderChoice.IGNORE) }
+                    action("ignore always") { wait.chooseBootloader(BootloaderChoice.IGNORE_ALWAYS) }
+                }
+                if (phase == RecoveryPhase.MANUAL || phase == RecoveryPhase.PAIR || phase == RecoveryPhase.BOOTLOADER)
+                    action("cancel") { wait.cancel() }
             }
             val message = Transfer.message
             progressLabel?.text = message
@@ -308,14 +314,22 @@ class Jukebox : Activity() {
             returningProduct = when (milestone) {
                 is TransferMilestone.FlashVerified -> milestone.product
                 is TransferMilestone.BackupVerified -> null
+                is TransferMilestone.BackupOnlySaved -> milestone.product
+                is TransferMilestone.BootloaderOnlyVerified -> milestone.product
                 null -> identity?.toString()
             }
             reconnectUntil = SystemClock.elapsedRealtime() + 20000
             lastProbe = 0
-            if (milestone is TransferMilestone.FlashVerified)
-                waiting("Flash verified. Waiting for the FM-1 to reconnect…", keepCabinet = true)
-            else waiting(keepCabinet = true)
-            if (result != "Record loaded and verified.") notice(result)
+            when (milestone) {
+                is TransferMilestone.FlashVerified ->
+                    waiting("Flash verified. Waiting for the FM-1 to reconnect…", keepCabinet = true)
+                is TransferMilestone.BackupOnlySaved ->
+                    waiting("Backup saved. Waiting for the FM-1 to reconnect…", keepCabinet = true)
+                is TransferMilestone.BootloaderOnlyVerified ->
+                    waiting("m-bootloader verified. Waiting for the FM-1 to reconnect…", keepCabinet = true)
+                else -> waiting(keepCabinet = true)
+            }
+            if (result != Transfer.action.completion) notice(result)
             return
         }
         if (reconnectUntil != 0L && SystemClock.elapsedRealtime() >= reconnectUntil) {
@@ -541,6 +555,7 @@ class Jukebox : Activity() {
                         android.content.ClipData.newPlainText("jukebox USB diagnostics",report))
                 }.show()
         }
+        action("install m-bootloader", ::confirmBootloaderInstall)
         body.addView(
             text(
                 "Firmware list from The Firmware Hub (CC BY 4.0), filtered by chip. Packages belong to their makers.",
@@ -551,6 +566,31 @@ class Jukebox : Activity() {
         action("the firmware hub") { link("https://thefirmwarehub.com") }
         action("open-source notices") {
             notice(assets.open("notices.txt").bufferedReader().use { it.readText() })
+        }
+        body.addView(text("jukebox v${BuildConfig.VERSION_NAME}", 14, grey))
+    }
+
+    private fun confirmBootloaderInstall() {
+        val selected = profile
+        val connected = instrument.single() != null || instrument.recoveryDevice() != null
+        when {
+            !connected -> notice("Connect an FM-1 and select a device profile, then try again.")
+            selected == null -> notice("Select a device profile, then try again.")
+            else -> {
+                val token = epoch
+                AlertDialog.Builder(this)
+                    .setTitle("Install m-bootloader 2.4 on ${selected.dir.name}?")
+                    .setNegativeButton("cancel", null)
+                    .setPositiveButton("proceed") { _, _ ->
+                        guarded {
+                            check(epoch == token && profile == selected) {
+                                "The connection changed. Select a device profile, then try again."
+                            }
+                            launchTransfer(TransferAction.BOOTLOADER)
+                        }
+                    }
+                    .show()
+            }
         }
     }
 
@@ -679,13 +719,10 @@ class Jukebox : Activity() {
                 val label = r.dir.name.orEmpty() + if (shown) "  ·  on device" else ""
                 row.addView(
                     button(label) {
-                        if (!shown)
-                            start(
-                                Target(
-                                    record = r,
-                                    save = latest ?: error("No complete backup in this record."),
-                                )
-                            )
+                        confirmRecordAction(r, shown) {
+                            if (shown) start(Target(record = r), backupOnly = true)
+                            else start(Target(record = r, save = latest ?: error("No complete backup in this record.")))
+                        }
                     }.withArt(LibraryArt.sleeves[sleeves.getValue(r.id)], 55, 44),
                     LinearLayout.LayoutParams(0, -2, 1f),
                 )
@@ -696,6 +733,21 @@ class Jukebox : Activity() {
                 libraryCard(row, latest?.let { "${it.label}   ·   ${date(it.time)}" })
             }
         }
+    }
+
+    private fun confirmRecordAction(record: Record, backupOnly: Boolean, proceed: () -> Unit) {
+        val token = epoch
+        val action = if (backupOnly) "Backup" else "Load"
+        AlertDialog.Builder(this)
+            .setTitle("$action ${record.dir.name}?")
+            .setNegativeButton("cancel", null)
+            .setPositiveButton("proceed") { _, _ ->
+                guarded {
+                    check(epoch == token) { "The connection changed. Choose a record again." }
+                    proceed()
+                }
+            }
+            .show()
     }
 
     private fun <T> readPage(
@@ -775,7 +827,9 @@ class Jukebox : Activity() {
         readPage({ store.history(r).map(store.PackageLabels()::recognize) }) { saves ->
             if (saves.isEmpty()) body.addView(text("No complete backups yet.", 16, grey))
             saves.forEach { save ->
-                action("${save.label}\n${date(save.time)}") { start(Target(r, save)) }
+                action("${save.label}\n${date(save.time)}") {
+                    confirmRecordAction(r, backupOnly = false) { start(Target(r, save)) }
+                }
             }
         }
     }
@@ -930,10 +984,7 @@ class Jukebox : Activity() {
     }
 
     private fun newRecordName(name: String, detail: String, done: (String) -> Unit) {
-        val baseName = safeName(name)
-        var suggested = baseName
-        var serial = 2
-        while (profile!!.dir.findFile(suggested) != null) suggested = baseName.take(80) + " " + serial++
+        val suggested = suggestRecordName(name) { profile!!.dir.findFile(it) != null }
         nameDialog("new record · $detail", suggested, "create and load", done)
     }
 
@@ -947,7 +998,7 @@ class Jukebox : Activity() {
             }
         }
         when {
-            v.local == null && v.url.isBlank() ->
+            !v.canInstall ->
                 notice(
                     "Get this build from its maker and place its .fwsc in the firmware folder."
                 )
@@ -968,6 +1019,9 @@ class Jukebox : Activity() {
         val selected = values.first()
         body.addView(text(selected.version + if (selected.local != null) "  ·  offline" else "  ·  online", 16, grey))
         action(if (update == null) "create record" else "update") { chooseRelease(selected, update) }
+        values.firstOrNull { it.website.isNotBlank() }?.website?.let { website ->
+            action("visit website") { link(website) }
+        }
         action("previous versions") { previousVersions(name, values, update) }
     }
 
@@ -1020,7 +1074,10 @@ class Jukebox : Activity() {
         load(1)
     }
 
-    private fun start(target: Target) {
+    private fun start(target: Target, backupOnly: Boolean = false) =
+        launchTransfer(if (backupOnly) TransferAction.BACKUP else TransferAction.SWITCH, target)
+
+    private fun launchTransfer(action: TransferAction, target: Target? = null) {
         val p = requireNotNull(profile)
         val unit = port
         val id = identity
@@ -1031,8 +1088,17 @@ class Jukebox : Activity() {
             "FM-1 disconnected. Reconnect and choose a profile."
         }
         val engine = instrument
-        Transfer.launch(applicationContext) { report ->
-            recovery.use { switchRecord(store, p, engine, unit, id, it, target, report) }
+        Transfer.launch(applicationContext, action) { report ->
+            recovery.use {
+                when (action) {
+                    TransferAction.SWITCH ->
+                        switchRecord(store, p, engine, unit, id, it, requireNotNull(target), report)
+                    TransferAction.BACKUP ->
+                        backupRecord(store, p, engine, unit, id, it, requireNotNull(target?.record), report)
+                    TransferAction.BOOTLOADER ->
+                        installBootloaderOnly(store, p, engine, unit, id, it, report)
+                }
+            }
         }
         // The foreground worker now owns cleanup, even if this Activity is destroyed.
         recoveryUnit = null

@@ -37,6 +37,20 @@ fun safeName(value: String) =
         "firmware"
     }
 
+internal fun suggestRecordName(
+    title: String,
+    exists: (String) -> Boolean,
+): String {
+    val base = safeName(title)
+    var name = base
+    var suffix = 2
+    while (exists(name)) name = "${base.take(80)} ${suffix++}"
+    return name
+}
+
+internal fun titleWithoutVersion(title: String) =
+    title.replace(Regex("""(?i)\s+v?\d+(?:[._-]\d+)+(?:[-+][\w.-]+)?$"""), "").trim()
+
 data class Profile(val dir: DocumentFile, val chip: String)
 
 data class Record(val dir: DocumentFile, val id: String)

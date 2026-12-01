@@ -145,21 +145,27 @@ class UsbBootConnection internal constructor(private val transport: ScsiTranspor
     }
 
     override fun authorize(plan: FlashWritePlan) {
-        require(plan.diagnostics == diagnostics)
+        require(plan.diagnostics == diagnostics) { "The flash write plan belongs to a different USB session." }
         writePlan = plan
     }
 
     override fun eraseSector(address: Int) {
-        requireNotNull(writePlan).checkSector(address)
-        protocol.eraseSector(address.toLong())
+        val plan = checkNotNull(writePlan) { "No flash write plan was authorized." }
+        plan.checkSector(address)
+        if (plan.operation == FlashOperation.MBOOT) protocol.eraseBootSector(address.toLong())
+        else protocol.eraseSector(address.toLong())
     }
 
     override fun programSector(address: Int, data: ByteArray) {
-        requireNotNull(writePlan).checkSector(address)
-        require(data.size == Recovery.SECTOR_SIZE)
+        val plan = checkNotNull(writePlan) { "No flash write plan was authorized." }
+        plan.checkSector(address)
+        require(data.size == Recovery.SECTOR_SIZE) { "A flash sector must be 4 KiB." }
         for (i in data.indices step 256) {
             val page = data.copyOfRange(i, i + 256)
-            if (page.any { it != 0xff.toByte() }) protocol.writeFlash((address + i).toLong(), page)
+            if (page.all { it == 0xff.toByte() }) continue
+            val offset = (address + i).toLong()
+            if (plan.operation == FlashOperation.MBOOT) protocol.writeBootPage(offset, page)
+            else protocol.writeFlash(offset, page)
         }
     }
 

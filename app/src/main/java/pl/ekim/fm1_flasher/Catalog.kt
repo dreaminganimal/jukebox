@@ -19,7 +19,11 @@ data class Release(
     val author: String = "",
     val local: DocumentFile? = null,
     val pickedFile: Boolean = false,
+    val hubUrl: String = "",
+    val website: String = "",
 ) {
+    val canInstall get() = local != null || url.isNotBlank() || hubUrl.isNotBlank()
+
     val title
         get() = "$name $version".trim()
 }
@@ -101,6 +105,14 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
                 )
                     "https://api.github.com/repos/$repo/releases/assets/$asset"
                 else ""
+            val path = row.optString("pkg").removePrefix("/")
+            val hubUrl = if (path.matches(Regex("""fw/[A-Za-z0-9_./+-]+\.fwsc""", RegexOption.IGNORE_CASE)) &&
+                path.split('/').none { it == "." || it == ".." }
+            ) "https://thefirmwarehub.com/$path" else ""
+            val website = runCatching { java.net.URI(row.optString("site")) }.getOrNull()
+                ?.takeIf { it.scheme.equals("https", true) && it.host != null && it.userInfo == null }
+                ?.toString() ?: repo.takeIf { it.matches(Regex("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")) }
+                ?.let { "https://github.com/$it" }.orEmpty()
             if (
                 row.optString("product").matches(Regex("FM-1_[0-9]+")) &&
                     row.optString("sha256").matches(Regex("[0-9a-f]{64}"))
@@ -115,6 +127,8 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
                         repo,
                         url,
                         row.optString("author"),
+                        hubUrl = hubUrl,
+                        website = website,
                     )
         }
         j.optJSONObject("stock")?.let { row ->
@@ -131,6 +145,7 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
                             .replace("https://github.com/", "https://raw.githubusercontent.com/")
                             .replace("/blob/", "/"),
                         "M-VAVE",
+                        website = "https://github.com/m-vave/fm1_open",
                     )
         }
         return result
@@ -143,10 +158,18 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
         (parse(JSONObject(bundled)) + saved).groupBy { it.product }
     }
 
-    fun titleForProduct(product: String): String? {
+    private fun releaseForProduct(product: String): Release? {
+        if (product == "FM-1_015" || product == "FM-1_016") return null
         if (!product.matches(Regex("FM-1_[0-9]{4,16}"))) return null
         val matching = identityTitles[product].orEmpty().distinctBy { it.hash to it.title }
-        return matching.singleOrNull()?.takeIf { it.name.isNotBlank() && it.version.isNotBlank() }?.title
+        return matching.singleOrNull()?.takeIf { it.name.isNotBlank() && it.version.isNotBlank() }
+    }
+
+    fun titleForProduct(product: String): String? = releaseForProduct(product)?.title
+
+    fun nameForProduct(product: String): String? = when (product) {
+        "FM-1_015", "FM-1_016" -> "M-VAVE stock"
+        else -> releaseForProduct(product)?.name
     }
 
     fun list(chip: String, refresh: Boolean = false): List<Release> {
@@ -171,6 +194,7 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
                                             pkg.identity.toString(),
                                             j.getString("chip"),
                                             j.optString("repo"),
+                                            website = j.optString("website"),
                                         )
                                     }
                         (known
@@ -256,13 +280,32 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
         return release.copy(local = file, pickedFile = true)
     }
 
-    fun prepare(r: Release): ByteArray {
-        val data = r.local?.let(shelf::bytes) ?: download(r.url, FirmwarePackage.MAX_SIZE, true)
-        FirmwarePackage.parse(
-            data,
-            r.hash,
-            r.product.ifBlank { FirmwarePackage.productPrefix(data) },
-        )
+    fun prepare(r: Release): ByteArray =
+        prepare(r) { download(it, FirmwarePackage.MAX_SIZE, true) }
+
+    internal fun prepare(r: Release, fetch: (String) -> ByteArray): ByteArray {
+        require(r.canInstall) { "No firmware package is available for this version." }
+        fun verify(data: ByteArray) = data.also {
+            FirmwarePackage.parse(
+                data, r.hash, r.product.ifBlank { FirmwarePackage.productPrefix(data) },
+            )
+        }
+        val data = when {
+            r.local != null -> verify(shelf.bytes(r.local))
+            r.url.isBlank() -> verify(fetch(r.hubUrl))
+            r.hubUrl.isBlank() -> verify(fetch(r.url))
+            else -> try {
+                verify(fetch(r.url))
+            } catch (primary: Exception) {
+                if (primary is InterruptedException || primary is java.util.concurrent.CancellationException) throw primary
+                try {
+                    verify(fetch(r.hubUrl))
+                } catch (fallback: Exception) {
+                    if (fallback !== primary) fallback.addSuppressed(primary)
+                    throw fallback
+                }
+            }
+        }
         if (r.local == null || r.pickedFile) {
             val name = safeName(if (r.pickedFile) r.local!!.name!!.substringBeforeLast('.') else r.title)
             val existing = shelf.firmware.findFile("$name.fwsc")
@@ -283,6 +326,7 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
                     .put("version", r.version)
                     .put("chip", r.chip)
                     .put("repo", r.repo)
+                    .put("website", r.website)
                     .toString(),
             )
             .apply()

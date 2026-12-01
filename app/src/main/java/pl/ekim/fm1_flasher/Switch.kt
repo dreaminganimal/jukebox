@@ -74,6 +74,7 @@ class Instrument(private val ctx: Context) {
         val name = profile.dir.name.orEmpty()
         var label: String? = null
         var sent = false
+        var requestedReboot = false
         var changed = false
         var recovered: UsbDevice? = null
         try {
@@ -82,33 +83,36 @@ class Instrument(private val ctx: Context) {
                 if (current != identity) { changed = true; return@use }
                 report("reading firmware label")
                 label = backupLabel(link, identity, port.usb.vendorId, port.usb.productId)
+                report("Waiting for the FM-1 to enter download mode…")
+                requestedReboot = true
                 link.send(Protocol.hex("F0 22 24 35 7D F7"))
                 sent = true
                 // Keep the MIDI handle open until the device leaves instrument mode.
-                recovered = prompt.awaitAutomatic(::recoveryDevice) { seconds ->
-                    report("Waiting for $name to enter download mode… ${seconds}s")
-                }
+                recovered = prompt.awaitAutomatic(::recoveryDevice)
             }
         } catch (e: Exception) {
             prompt.checkCancelled()
             if (e is InterruptedException) throw e
-            // A silent or disconnected MIDI endpoint can still be recovered manually.
+            // A reboot may close the MIDI endpoint during send. Give recovery its normal grace period.
+            if (requestedReboot && prompt.phase != RecoveryPhase.AUTOMATIC)
+                recovered = prompt.awaitAutomatic(::recoveryDevice)
         }
-        if (!sent || prompt.manual || recovered == null) prompt.phase = RecoveryPhase.MANUAL
         check(!changed) { "Instrument changed. Reconnect and choose its profile." }
         var rejected: Int? = null
         var reason = ""
         val expected = shelf.boundUid(profile)
         while (true) {
             prompt.checkCancelled()
-            val device = recovered ?: recoveryDevice()
-            recovered = null
-            if (device == null || device.deviceId == rejected) {
-                prompt.phase = RecoveryPhase.MANUAL
-                report(reason + "Waiting for $name in download mode. With m-bootloader, hold REC while powering on. Keep USB connected.")
-                Thread.sleep(200)
-                continue
+            val device = recovered ?: prompt.awaitManual(
+                { recoveryDevice()?.takeUnless { it.deviceId == rejected } },
+            ) { missing ->
+                report(
+                    reason + (if (missing) "Still waiting for the selected FM-1 in download mode.\n\n" else "") +
+                        "The FM-1 hasn’t entered download mode. If m-bootloader is installed, " +
+                        "turn the FM-1 off, then turn it on while holding REC. Tap proceed when it’s ready.",
+                )
             }
+            recovered = null
             prompt.phase = RecoveryPhase.CONNECTING
             val flash = openRecovery(device, report)
             try {
@@ -145,6 +149,15 @@ class Instrument(private val ctx: Context) {
             } catch (e: Exception) { flash.close(); throw e }
         }
     }
+
+    internal fun awaitBootloaderStartup(expected: FirmwareIdentity): Pair<UsbMidi, FirmwareIdentity> =
+        waitFor(20_000, "The FM-1 did not restart into its previous firmware after the bootloader install.") {
+            val port = single() ?: return@waitFor null
+            val running = runCatching { midi.open(port).use(::identify) }.getOrNull() ?: return@waitFor null
+            check(running.sameAs(expected)) { "A different firmware answered after the bootloader restart." }
+            verifiedLoaderId = null
+            port to running
+        }
 
     fun openRecovery(device: UsbDevice, report: (String) -> Unit): UsbBootConnection {
         fun openSession(expected: UsbDevice?): UsbBootConnection {
@@ -207,35 +220,102 @@ class Instrument(private val ctx: Context) {
     }
 }
 
-enum class RecoveryPhase { NONE, COUNTDOWN, MANUAL, CONNECTING, PAIR }
+enum class RecoveryPhase { NONE, AUTOMATIC, MANUAL, CONNECTING, PAIR, BOOTLOADER }
+
+internal enum class BootloaderChoice { INSTALL, IGNORE, IGNORE_ALWAYS }
+
+internal object BootloaderOffer {
+    const val ASSET = "fm1-uboot-2.4.boot"
+    const val HASH = "677ae52a11721b1811b2688b45f6f0cfae51882810e0a4f4b409da08ce5b49e4"
+    // Official FM-1 V15 and V16 boot payloads, respectively.
+    private val stock = setOf(
+        "730e54f0a439f58d147be4364ad21e19566945ada9d3a7bbc8371dce5068d3ef",
+        "b88747cb72afc554d6ca078594a89f4fdcea5a74d26345b633f8e2524e7e3415",
+    )
+
+    fun eligible(image: ByteArray, id: Long): Boolean {
+        if (ChipDetector.classify(id) == FlashChip.UNKNOWN) return false
+        return runCatching {
+            FlashLayout.checkBoot(image)
+            val boot = FlashLayout.storedBoot(image)
+            FlashLayout.bootIdentity(boot) == null && FirmwarePackage.sha256(boot) in stock
+        }.getOrDefault(false)
+    }
+}
 
 class RecoveryWait {
     @Volatile var usedManual = false
         private set
     @Volatile var phase = RecoveryPhase.NONE
         set(value) { if (value == RecoveryPhase.MANUAL) usedManual = true; field = value }
-    @Volatile var manual = false
+    @Volatile private var proceedRequested = false
     @Volatile var paired = false
     @Volatile var cancelled = false
+    @Volatile private var bootloaderChoice: BootloaderChoice? = null
+
+    @Synchronized
+    internal fun chooseBootloader(choice: BootloaderChoice) {
+        if (phase == RecoveryPhase.BOOTLOADER && bootloaderChoice == null && !cancelled) {
+            bootloaderChoice = choice
+        }
+    }
+
+    internal fun awaitBootloaderChoice(attached: () -> Boolean, report: (String) -> Unit): BootloaderChoice {
+        bootloaderChoice = null
+        report("Would you like to install m-bootloader? jukebox will save a verified backup first.")
+        phase = RecoveryPhase.BOOTLOADER
+        val deadline = SystemClock.elapsedRealtime() + 120_000
+        try {
+            while (true) {
+                checkCancelled()
+                check(attached()) { "FM-1 disconnected before the bootloader decision." }
+                bootloaderChoice?.let { return it }
+                check(SystemClock.elapsedRealtime() < deadline) { "The bootloader prompt timed out." }
+                Thread.sleep(100)
+            }
+        } finally {
+            phase = RecoveryPhase.NONE
+        }
+    }
+
     fun <T : Any> awaitAutomatic(
         find: () -> T?,
         clock: () -> Long = SystemClock::elapsedRealtime,
         pause: (Long) -> Unit = Thread::sleep,
-        countdown: (Long) -> Unit,
     ): T? {
-        val end = clock() + 20000
-        phase = RecoveryPhase.COUNTDOWN
-        while (!manual) {
+        val end = clock() + 5000
+        phase = RecoveryPhase.AUTOMATIC
+        while (true) {
             checkCancelled()
             find()?.let { return it }
             val remaining = end - clock()
-            if (remaining <= 0) break
-            countdown((remaining + 999) / 1000)
+            if (remaining <= 0) return null
             pause(minOf(150, remaining))
         }
-        checkCancelled()
+    }
+
+    @Synchronized
+    fun proceed() {
+        if (phase == RecoveryPhase.MANUAL && !cancelled) proceedRequested = true
+    }
+
+    fun <T : Any> awaitManual(
+        find: () -> T?,
+        pause: (Long) -> Unit = Thread::sleep,
+        prompt: (Boolean) -> Unit,
+    ): T {
+        proceedRequested = false
+        prompt(false)
         phase = RecoveryPhase.MANUAL
-        return null
+        while (true) {
+            checkCancelled()
+            if (proceedRequested) {
+                proceedRequested = false
+                find()?.let { return it }
+                prompt(true)
+            }
+            pause(150)
+        }
     }
 
     fun checkCancelled() {
@@ -279,6 +359,14 @@ internal const val FLASH_VERIFIED = "saving the verified record"
 internal sealed interface TransferMilestone {
     data class BackupVerified(val backup: OutgoingBackup) : TransferMilestone
     data class FlashVerified(val product: String) : TransferMilestone
+    data class BackupOnlySaved(val product: String?) : TransferMilestone
+    data class BootloaderOnlyVerified(val product: String?) : TransferMilestone
+}
+
+internal enum class TransferAction(val title: String, val completion: String) {
+    SWITCH("switching records", "Record loaded and verified."),
+    BACKUP("backing up record", "Backup saved and verified."),
+    BOOTLOADER("installing m-bootloader", "m-bootloader 2.4 installed and verified."),
 }
 
 object Transfer {
@@ -300,14 +388,18 @@ object Transfer {
         when (next) {
             is TransferMilestone.BackupVerified -> CabinetSession.backupVerified(next.backup)
             is TransferMilestone.FlashVerified -> CabinetSession.flashVerified()
+            is TransferMilestone.BackupOnlySaved, is TransferMilestone.BootloaderOnlyVerified -> Unit
         }
         milestone = next
     }
     @Volatile var result: String? = null
+    @Volatile internal var action = TransferAction.SWITCH
+        private set
 
     @Synchronized
-    fun launch(ctx: Context, block: ((String) -> Unit) -> Unit) {
+    internal fun launch(ctx: Context, action: TransferAction, block: ((String) -> Unit) -> Unit) {
         check(!running)
+        this.action = action
         recovery = RecoveryWait()
         running = true
         milestone = null
@@ -326,9 +418,10 @@ object Transfer {
             try {
                 lock.acquire(20 * 60 * 1000L)
                 block { status -> message = status }
-                result = "Record loaded and verified."
+                result = action.completion
             } catch (e: java.util.concurrent.CancellationException) {
-                result = "Switch cancelled."
+                result = if (milestone == null) "Backup cancelled. No firmware was written."
+                    else "Switch cancelled."
             } catch (e: Exception) {
                 val report = buildString {
                     appendLine(
@@ -340,7 +433,10 @@ object Transfer {
                     appendLine("Stage: $message")
                     generateSequence<Throwable>(e) { it.cause }
                         .take(5)
-                        .forEach { appendLine(it.message ?: it.javaClass.simpleName) }
+                        .forEach {
+                            appendLine(it.message ?: it.javaClass.simpleName)
+                            it.stackTrace.firstOrNull()?.let { frame -> appendLine("  at $frame") }
+                        }
                 }
                 app.getSharedPreferences("diagnostics", 0)
                     .edit()
@@ -409,17 +505,71 @@ fun switchRecord(
         require(profile.dir.findFile(validName(target.newName)) == null) {
             "Record name already exists."
         }
+    val (connection, label) = connectForTransfer(shelf, profile, instrument, port, identity, recoveryUnit, report)
+    val wait = Transfer.recovery
+    val initialIdentity = identity.takeUnless { wait.usedManual }
+    var activeFlash: UsbBootConnection? = connection
+    try {
+        switchConnected(
+            shelf, profile, initialIdentity, target, input, connection, label,
+            milestone = Transfer::advance,
+            chooseBootloader = initialIdentity?.let {
+                { wait.awaitBootloaderChoice(
+                    { instrument.recoveryDevice()?.deviceId == connection.attachmentId }, report,
+                ) }
+            },
+            restartAfterBootloader = initialIdentity?.let { before ->
+                {
+                    report("checking startup after installing m-bootloader")
+                    connection.restart()
+                    activeFlash = null
+                    connection.close()
+                    val (endpoint, running) = instrument.awaitBootloaderStartup(before)
+                    instrument.enter(shelf, profile, endpoint, running, report).first.also {
+                        activeFlash = it
+                    }
+                }
+            },
+            report = report,
+        )
+    } finally {
+        activeFlash?.close()
+    }
+}
+
+private fun connectForTransfer(
+    shelf: Shelf,
+    profile: Profile,
+    instrument: Instrument,
+    port: UsbMidi?,
+    identity: FirmwareIdentity?,
+    recoveryUnit: RecoveryUnit?,
+    report: (String) -> Unit,
+): Pair<UsbBootConnection, String?> {
     report("connecting to flash memory")
-    val (connection, label) = if (recoveryUnit == null) {
+    return if (recoveryUnit == null) {
         instrument.enter(shelf, profile, requireNotNull(port), requireNotNull(identity), report)
     } else {
         report("checking physical unit on the open recovery connection")
         recoveryUnit.claim(instrument.recoveryDevice()?.deviceId, shelf.boundUid(profile)) to null
     }
-    connection.use { flash ->
-        switchConnected(
-            shelf, profile, identity.takeUnless { Transfer.recovery.usedManual }, target, input,
-            flash, label, milestone = Transfer::advance, report = report,
+}
+
+internal fun backupRecord(
+    shelf: Shelf,
+    profile: Profile,
+    instrument: Instrument,
+    port: UsbMidi?,
+    identity: FirmwareIdentity?,
+    recoveryUnit: RecoveryUnit?,
+    record: Record,
+    report: (String) -> Unit,
+) {
+    val (connection, label) = connectForTransfer(shelf, profile, instrument, port, identity, recoveryUnit, report)
+    connection.use {
+        backupConnected(
+            shelf, profile, identity.takeUnless { Transfer.recovery.usedManual }, record, it, label,
+            Transfer::advance, report,
         )
     }
 }
@@ -432,6 +582,231 @@ interface RecordFlash : RecoveryFlash {
     fun restart()
 }
 
+private fun readVerifiedFlash(
+    shelf: Shelf,
+    profile: Profile,
+    identity: FirmwareIdentity?,
+    flash: RecordFlash,
+    report: (String) -> Unit,
+): Pair<DeviceDiagnostics, ByteArray> {
+    val info = requireNotNull(flash.diagnostics)
+    require(info.chipKey == 0x980F && info.capacity == FlashLayout.SIZE)
+    val bound = shelf.boundUid(profile)
+    check(bound == null || bound == info.uid) { "This FM-1 belongs to another profile." }
+    checkNotNull(info.uid) { "The FM-1 did not report a physical unit ID." }
+    report("reading current record")
+    val before = Recovery.readAll(flash) { report("reading current record · $it%") }
+    report("checking backup")
+    check(Recovery.readAll(flash) { report("checking backup · $it%") }.contentEquals(before)) {
+        "The two backup reads differ."
+    }
+    if (identity == null) require(FlashLayout.analyze(before, info.chipKey).fm1Evidence) {
+        "Recovery flash does not identify a supported FM-1."
+    }
+    return info to before
+}
+
+internal fun backupConnected(
+    shelf: Shelf,
+    profile: Profile,
+    identity: FirmwareIdentity?,
+    record: Record,
+    flash: RecordFlash,
+    liveLabel: String? = null,
+    milestone: (TransferMilestone) -> Unit = {},
+    report: (String) -> Unit,
+) {
+    var saved = false
+    try {
+        val (info, image) = readVerifiedFlash(shelf, profile, identity, flash, report)
+        val uid = requireNotNull(info.uid)
+        val latest = checkNotNull(shelf.history(record).firstOrNull()) { "The active record no longer has a backup." }
+        val sessions = shelf.ctx.getSharedPreferences("sessions", 0)
+        val belongsToUnit = latest.info.optString("unit id").equals(uid, ignoreCase = true)
+        val matches = if (identity == null) {
+            latest.info.optString("sha256").equals(platformSha256(image), ignoreCase = true)
+        } else {
+            shelf.recordListing(profile, identity).first == record.id &&
+                sessions.getString("$uid.code", null) == appFingerprint(image, info.chipKey)
+        }
+        check(belongsToUnit && matches) { "The connected firmware no longer matches this record. Reconnect and check the record list." }
+        val product = identity?.toString() ?: latest.info.optString("product").ifBlank {
+            latest.info.optString("firmware")
+        }
+        report("saving verified backup")
+        shelf.save(record, image, info, liveLabel ?: latest.label, product, latest.info.optString("family"), liveLabel)
+        saved = true
+        milestone(TransferMilestone.BackupOnlySaved(product.takeIf { it.isNotBlank() }))
+        report("restarting instrument")
+        flash.restart()
+    } catch (e: Exception) {
+        if (!saved) {
+            runCatching { flash.restart() }
+            throw e
+        }
+        throw IllegalStateException("Backup saved and verified. The FM-1 restart could not be confirmed.", e)
+    }
+}
+
+private data class CurrentRecord(
+    val record: Record?,
+    val title: String,
+    val product: String,
+    val family: String,
+    val suggestedName: String,
+    val fingerprint: String,
+)
+
+private fun identifyCurrentRecord(
+    shelf: Shelf,
+    profile: Profile,
+    identity: FirmwareIdentity?,
+    info: DeviceDiagnostics,
+    before: ByteArray,
+    liveLabel: String?,
+): CurrentRecord {
+    val prefs = shelf.ctx.getSharedPreferences("sessions", 0)
+    val uid = requireNotNull(info.uid)
+    val fingerprint = appFingerprint(before, info.chipKey)
+    val records = shelf.records(profile)
+    val exact = if (identity == null)
+        shelf.recoveryMatch(records.map { it to shelf.history(it).firstOrNull() },
+            platformSha256(before), uid, prefs.getString("$uid.active", null))
+    else null
+    val previous = exact?.first ?:
+        records
+            .singleOrNull { it.id == prefs.getString("$uid.active", null) }
+            ?.takeIf {
+                prefs.getString("$uid.code", null) == fingerprint &&
+                    !prefs.contains("$uid.pending")
+            }
+    val previousTitle = (exact?.second?.label ?: previous?.let { prefs.getString("$uid.title", null) })
+        ?.takeUnless { it.isBlank() || it.matches(Regex("FM-1_[0-9]+")) }
+    val identified = if (previousTitle == null)
+        shelf.PackageLabels().match(fingerprint, info.chipKey)
+    else null
+    val productBefore = identity?.toString() ?: exact?.second?.info?.optString("product")?.takeIf { it.isNotBlank() } ?: previous?.let { prefs.getString("$uid.product", null) } ?: "unknown firmware"
+    val catalog = Catalog(shelf)
+    val sourceTitle = previousTitle ?: liveLabel ?: identified?.first
+        ?: catalog.titleForProduct(productBefore) ?: productBefore
+    val family = (exact?.second?.info?.optString("family") ?: previous?.let { prefs.getString("$uid.family", null) })?.takeIf { it.isNotBlank() }
+        ?: identified?.second.orEmpty()
+    val name = if (records.isEmpty()) {
+        family.takeIf { it.isNotBlank() } ?: liveLabel?.let(::titleWithoutVersion)
+            ?: catalog.nameForProduct(productBefore)
+            ?: sourceTitle.takeUnless { it == "unknown firmware" }?.let(::titleWithoutVersion).orEmpty()
+    } else "Saved $sourceTitle"
+    return CurrentRecord(previous, sourceTitle, productBefore, family, name, fingerprint)
+}
+
+private fun saveCurrentRecord(
+    shelf: Shelf,
+    profile: Profile,
+    current: CurrentRecord,
+    image: ByteArray,
+    info: DeviceDiagnostics,
+    liveLabel: String?,
+    reservedName: String = "",
+): Record {
+    val record = current.record ?: shelf.create(
+        profile, suggestRecordName(current.suggestedName) { profile.dir.findFile(it) != null || it == reservedName },
+    )
+    shelf.save(record, image, info, current.title, current.product, current.family, liveLabel)
+    return record
+}
+
+private fun bootloaderPlan(shelf: Shelf, before: ByteArray, info: DeviceDiagnostics): FlashWritePlan {
+    val payload = shelf.ctx.assets.open(BootloaderOffer.ASSET).use { it.readBytes() }
+    return FlashWritePlan.create(FlashOperation.MBOOT, before, info, payload, BootloaderOffer.HASH)
+}
+
+private fun writeBootloader(
+    flash: RecordFlash,
+    info: DeviceDiagnostics,
+    before: ByteArray,
+    plan: FlashWritePlan,
+    report: (String) -> Unit,
+) {
+    report("installing m-bootloader 2.4")
+    flash.authorize(plan)
+    DeviceToolsWriter.apply(
+        flash, info, before, plan,
+        { report("installing m-bootloader 2.4 · $it%") },
+        beforeFinalRead = { report("verifying m-bootloader and the full flash") },
+    )
+}
+
+internal fun installBootloaderOnly(
+    shelf: Shelf,
+    profile: Profile,
+    instrument: Instrument,
+    port: UsbMidi?,
+    identity: FirmwareIdentity?,
+    recoveryUnit: RecoveryUnit?,
+    report: (String) -> Unit,
+) {
+    val (connection, label) = connectForTransfer(shelf, profile, instrument, port, identity, recoveryUnit, report)
+    connection.use {
+        installBootloaderConnected(
+            shelf, profile, identity.takeUnless { Transfer.recovery.usedManual }, it, label,
+            Transfer::advance, report,
+        )
+    }
+}
+
+internal fun installBootloaderConnected(
+    shelf: Shelf,
+    profile: Profile,
+    identity: FirmwareIdentity?,
+    flash: RecordFlash,
+    liveLabel: String? = null,
+    milestone: (TransferMilestone) -> Unit = {},
+    report: (String) -> Unit,
+) {
+    var writing = false
+    var verified = false
+    try {
+        val (info, before) = readVerifiedFlash(shelf, profile, identity, flash, report)
+        val installed = FlashLayout.analyze(before, info.chipKey).bootloader
+        check(installed == null) { "$installed is already installed." }
+        check(BootloaderOffer.eligible(before, info.flashId)) {
+            "The FM-1 does not have a recognized stock V15 or V16 bootloader."
+        }
+        val plan = bootloaderPlan(shelf, before, info)
+        shelf.bind(profile, info)
+        val current = identifyCurrentRecord(shelf, profile, identity, info, before, liveLabel)
+        report("saving verified backup")
+        val record = saveCurrentRecord(shelf, profile, current, before, info, liveLabel)
+        writing = true
+        writeBootloader(flash, info, before, plan, report)
+        verified = true
+        val product = current.product.takeIf { it.matches(Regex("FM-1_[0-9]+")) }
+        milestone(TransferMilestone.BootloaderOnlyVerified(product))
+        if (product != null) {
+            val uid = requireNotNull(info.uid)
+            check(shelf.ctx.getSharedPreferences("sessions", 0).edit()
+                .putString("$uid.active", record.id)
+                .putString("$uid.code", current.fingerprint)
+                .putString("$uid.product", product)
+                .putString("$uid.title", current.title)
+                .putString("$uid.family", current.family)
+                .putLong("$uid.used.${record.id}", System.currentTimeMillis())
+                .remove("$uid.pending")
+                .commit()) { "The verified record could not be marked as current." }
+        }
+        report("restarting instrument")
+        flash.restart()
+    } catch (e: Exception) {
+        if (!writing) {
+            runCatching { flash.restart() }
+            throw e
+        }
+        val message = if (verified) "m-bootloader verified. The original full backup is saved."
+            else "The m-bootloader write did not verify. The original full backup is saved."
+        throw IllegalStateException("$message ${e.message.orEmpty()}", e)
+    }
+}
+
 internal fun switchConnected(
     shelf: Shelf,
     profile: Profile,
@@ -441,55 +816,26 @@ internal fun switchConnected(
     flash: RecordFlash,
     liveLabel: String? = null,
     milestone: (TransferMilestone) -> Unit = {},
+    chooseBootloader: (() -> BootloaderChoice)? = null,
+    restartAfterBootloader: (() -> RecordFlash)? = null,
     report: (String) -> Unit,
 ): String {
     val prefs = shelf.ctx.getSharedPreferences("sessions", 0)
     val isPackage = target.release != null
     var writing = false
     var verified = false
+    var installingBootloader = false
     try {
         if (target.imported != null) require(
             target.record == null && target.save == null && !isPackage && !target.update && target.newName.isNotBlank()
         )
-        val info = requireNotNull(flash.diagnostics)
-        require(info.chipKey == 0x980F && info.capacity == FlashLayout.SIZE)
-        val bound = shelf.boundUid(profile)
-        check(bound == null || bound == info.uid) { "This FM-1 belongs to another profile." }
+        val (info, before) = readVerifiedFlash(shelf, profile, identity, flash, report)
         val uid = requireNotNull(info.uid)
-        report("reading current record")
-        val before = Recovery.readAll(flash) { report("reading current record · $it%") }
-        report("checking backup")
-        check(Recovery.readAll(flash) { report("checking backup · $it%") }.contentEquals(before)) {
-            "The two backup reads differ."
-        }
-        if (identity == null) require(FlashLayout.analyze(before, info.chipKey).fm1Evidence) {
-            "Recovery flash does not identify a supported FM-1."
-        }
         report("preparing the record switch")
         shelf.bind(profile, info)
-        val fingerprint = appFingerprint(before, info.chipKey)
-        val records = shelf.records(profile)
-        val exact = if (identity == null)
-            shelf.recoveryMatch(records.map { it to shelf.history(it).firstOrNull() },
-                platformSha256(before), uid, prefs.getString("$uid.active", null))
-        else null
-        val previous = exact?.first ?:
-            records
-                .singleOrNull { it.id == prefs.getString("$uid.active", null) }
-                ?.takeIf {
-                    prefs.getString("$uid.code", null) == fingerprint &&
-                        !prefs.contains("$uid.pending")
-                }
-        val previousTitle = (exact?.second?.label ?: previous?.let { prefs.getString("$uid.title", null) })
-            ?.takeUnless { it.isBlank() || it.matches(Regex("FM-1_[0-9]+")) }
-        val identified = if (previousTitle == null)
-            shelf.PackageLabels().match(fingerprint, info.chipKey)
-        else null
-        val productBefore = identity?.toString() ?: exact?.second?.info?.optString("product")?.takeIf { it.isNotBlank() } ?: previous?.let { prefs.getString("$uid.product", null) } ?: "unknown firmware"
-        val sourceTitle = previousTitle ?: liveLabel ?: identified?.first
-            ?: Catalog(shelf).titleForProduct(productBefore) ?: productBefore
-        val family = (exact?.second?.info?.optString("family") ?: previous?.let { prefs.getString("$uid.family", null) })?.takeIf { it.isNotBlank() }
-            ?: identified?.second.orEmpty()
+        val current = identifyCurrentRecord(shelf, profile, identity, info, before, liveLabel)
+        val previous = current.record
+        val family = current.family
         if (target.update)
             require(
                 previous?.id == target.record?.id &&
@@ -508,12 +854,27 @@ internal fun switchConnected(
                     it.getString("unit id").lowercase(),
                 )
             }
+        val bootPrefs = shelf.ctx.getSharedPreferences("bootloader-offers", 0)
+        val bootPlan = if (
+            chooseBootloader != null && restartAfterBootloader != null &&
+            !bootPrefs.getBoolean(uid, false) && BootloaderOffer.eligible(before, info.flashId)
+        ) {
+            when (chooseBootloader()) {
+                BootloaderChoice.IGNORE -> null
+                BootloaderChoice.IGNORE_ALWAYS -> {
+                    check(bootPrefs.edit().putBoolean(uid, true).commit()) { "Could not save the bootloader preference." }
+                    null
+                }
+                BootloaderChoice.INSTALL -> bootloaderPlan(shelf, before, info)
+            }
+        } else null
+        val firmwareBefore = bootPlan?.targetImage() ?: before
         val plan =
             FlashWritePlan.create(
                 if (target.update) FlashOperation.UPDATE
                 else if (isPackage) FlashOperation.FRESH
                 else if (target.imported != null) FlashOperation.IMPORT else FlashOperation.RESTORE,
-                before,
+                firmwareBefore,
                 info,
                 input,
                 platformSha256(input),
@@ -534,18 +895,17 @@ internal fun switchConnected(
             }
         }
         report("saving verified backup")
-        val source =
-            previous
-                ?: run {
-                    val base = if (records.isEmpty()) "Original setup" else "Saved " + sourceTitle
-                    var label = base
-                    var n = 2
-                    while (profile.dir.findFile(label) != null || label == target.newName) label =
-                        "$base ${n++}"
-                    shelf.create(profile, label)
-                }
-        shelf.save(source, before, info, sourceTitle, productBefore, family, liveLabel)
+        saveCurrentRecord(shelf, profile, current, before, info, liveLabel, target.newName)
         val backup = OutgoingBackup(uid, platformSha256(before))
+        val firmwareFlash = if (bootPlan != null) {
+            installingBootloader = true
+            writing = true
+            milestone(TransferMilestone.BackupVerified(backup))
+            writeBootloader(flash, info, before, bootPlan, report)
+            checkNotNull(restartAfterBootloader).invoke().also {
+                check(it.diagnostics == info) { "The FM-1 hardware identity changed after restart." }
+            }
+        } else flash
         val dest = target.record ?: shelf.create(profile, target.newName)
         val title = target.release?.title ?: target.imported?.title ?: target.save!!.label
         val newFamily = target.release?.name ?: target.imported?.family ?: metadata!!.optString("family")
@@ -553,14 +913,15 @@ internal fun switchConnected(
             target.release?.product?.ifBlank { FirmwarePackage.productPrefix(input) }
                 ?: target.imported?.product ?: metadata!!.optString("product", metadata.optString("firmware"))
         check(prefs.edit().putString("$uid.pending", dest.id).commit())
-        milestone(TransferMilestone.BackupVerified(backup))
+        if (bootPlan == null) milestone(TransferMilestone.BackupVerified(backup))
+        installingBootloader = false
         report(STARTING_WRITE)
         writing = true
-        flash.authorize(plan)
+        firmwareFlash.authorize(plan)
         DeviceToolsWriter.apply(
-            flash,
+            firmwareFlash,
             info,
-            before,
+            firmwareBefore,
             plan,
             { report("loading and verifying · $it%") },
             beforeFinalRead = { report("verifying the full flash") },
@@ -582,9 +943,14 @@ internal fun switchConnected(
                 .commit()
         )
         report("restarting instrument")
-        flash.restart()
+        firmwareFlash.restart()
         return product
     } catch (e: Exception) {
+        if (installingBootloader) throw IllegalStateException(
+            "The firmware switch stopped during the m-bootloader step. The original full backup is saved. " +
+                (e.message ?: "Check the device before retrying."),
+            e,
+        )
         if (!writing) {
             runCatching { flash.restart() }
             throw IllegalStateException("No firmware was written. ${e.message ?: "Could not prepare the switch."}", e)
