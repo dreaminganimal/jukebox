@@ -4,7 +4,7 @@ A USB host Android app for switching an M-VAVE FM-1 between named records. Each 
 
 ## First connection
 
-Use an Android 13 or newer phone with USB host and MIDI support and a data-capable USB cable. Open jukebox and connect one FM-1 running in normal instrument mode. Choose or create the folder `Download/jukebox` in the Android folder picker (Files typically displays “Downloads”). Settings can change this location. Choosing another folder opens that library. Existing files stay where they are.
+Use an Android 13 or newer phone with USB host and MIDI support and a data-capable USB cable. Open jukebox and connect one FM-1 running in normal instrument mode. On first launch, jukebox prepares `Downloads/jukebox`. Tap **proceed**, then **Use this folder** and **Allow** in Android’s folder picker. If the picker opens elsewhere, select **Downloads → jukebox**. Existing installations keep their configured library. Settings can change this location. Choosing another folder opens that library. Existing files stay where they are.
 
 Tap your device profile or **+ new device**, enter a name, and select the old Puya or new UC25HQ80 chip. The app checks the FM-1 MIDI identity before showing the picker. On its first transfer it binds the profile to the physical flash UID and checks the chip. Subsequent writes require that same UID. Android may ask for USB access again when the FM-1 enters download mode.
 
@@ -66,7 +66,7 @@ jukebox/
 
 The BIN is raw flash in device order. Keep it alongside the matching JSON when copying to another tool. The sidecar uses M-Flasher field names, including the full-image SHA-256, unit ID, chip key and JEDEC ID, plus jukebox capture time and firmware family. This format was checked against M-Flasher source and a local M-Flasher+ 1.0.3 sidecar. Physical restore interoperability still needs testing. M-Flasher+ backups with these fields can be placed in a record folder.
 
-The app discovers moved record folders and manually added packages on opening the corresponding library. Keep **record.json** when renaming or moving a record. A file's recorded device identity still applies after moving it. Removing a record leaves all shared firmware in place.
+The app discovers moved record folders and manually added packages on opening the corresponding library. Keep **record.json** when renaming or moving a record. Device icons and album art are saved in **device.json** and **record.json**. If you’re upgrading, open jukebox after installing the update to migrate existing artwork choices before uninstalling. A file's recorded device identity still applies after moving it. Removing a record leaves all shared firmware in place.
 
 The Firmware Hub catalog refreshes daily or when refresh is tapped. Jukebox checks packages against the release digest. If the GitHub asset is missing or unavailable, jukebox tries the Hub’s direct package for the exact version. For indexed GitHub release assets, **previous versions** finds matching filenames with published SHA-256 digests. History and offline duplicates are grouped by package hash. Some builds are distributed through maker-specific installers. These can be imported by placing a standalone .fwsc in the firmware folder. An unknown chip-support label requires explicit selection. Without a network connection, downloaded packages and existing records work locally.
 

@@ -32,29 +32,36 @@ class LibraryArtTest {
         }
     }
 
-    @Test fun assignsUnusedSleevesAndRetainsManualDuplicates() {
-        val context = RuntimeEnvironment.getApplication() as android.content.Context
+    @Test fun artworkSurvivesClearedPreferencesAndProfileRename() {
+        val context = RuntimeEnvironment.getApplication()
+        val dir = java.nio.file.Files.createTempDirectory("jukebox-art").toFile()
+        val root = androidx.documentfile.provider.DocumentFile.fromFile(dir)
+        val store = Shelf(context, root)
+        val profile = store.profile("pink", "new")
+        repeat(18) { index ->
+            requireNotNull(profile.dir.createDirectory("record-$index"))
+        }
+        val records = store.records(profile)
+        val legacy = context.getSharedPreferences("libraryArtwork", 0)
+        legacy.edit().putInt("device/${profile.dir.uri}", 5)
+            .putInt("record/${records.first().id}", 4).commit()
         val art = LibraryArt(context)
-        val ids = (0..17).map { "record-$it" }
-        val initial = art.sleeves(ids)
+        art.migrate(store)
+        assertEquals(5, art.device(store, profile))
+        val initial = art.sleeves(store, records)
+        assertEquals(4, initial.getValue(records.first().id))
         assertEquals(18, initial.values.toSet().size)
-        assertEquals(initial, LibraryArt(context).sleeves(ids.reversed()))
-        val free = initial.getValue(ids.last())
-        art.setSleeve(ids.last(), initial.getValue(ids.first()))
-        val all = art.sleeves(ids + "new")
-        assertEquals(free, all["new"])
-        assertEquals(all[ids.first()], all[ids.last()])
-        assertTrue(art.sleeves(ids + "new" + "overflow").getValue("overflow") in 0..17)
-    }
 
-    @Test fun iconSurvivesProfileRenameAndNewProfileStartsFresh() {
-        val art = LibraryArt(RuntimeEnvironment.getApplication())
-        art.setDevice("pink", 5)
-        art.moveDevice("pink", "rose")
-        assertEquals(5, art.device("rose"))
-        assertEquals(0, art.device("pink"))
-        art.removeDevice("rose")
-        assertEquals(0, art.device("rose"))
+        store.saveRecordArt(records.last(), LibraryArt.sleeveNames[4])
+        val edited = store.editProfile(profile, "rose", "old")
+        legacy.edit().clear().commit()
+        val reopened = Shelf(context, root)
+        val reloaded = LibraryArt(context)
+        assertEquals(5, reloaded.device(reopened, edited))
+        val restored = reloaded.sleeves(reopened, reopened.records(edited))
+        assertEquals(4, restored.getValue(records.first().id))
+        assertEquals(4, restored.getValue(records.last().id))
+        assertEquals(initial + (records.last().id to 4), restored)
     }
 
     @Test fun galleryDisplaysEveryIllustrationAndSelectsByIndex() {

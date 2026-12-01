@@ -2,39 +2,61 @@ package pl.ekim.fm1_flasher
 
 import android.content.Context
 
-/** Cosmetic choices live apart from the flash library and its verification metadata. */
+/** Reads pre-1.2.2 preferences for migration into shared library metadata. */
 internal class LibraryArt(ctx: Context) {
     private val prefs = ctx.getSharedPreferences("libraryArtwork", 0)
 
-    fun device(key: String) = prefs.getInt("device/$key", 0).coerceIn(deviceNames.indices)
-    fun setDevice(key: String, index: Int) {
-        require(index in deviceNames.indices)
-        prefs.edit().putInt("device/$key", index).apply()
-    }
+    private fun device(key: String) = prefs.getInt("device/$key", 0).coerceIn(deviceNames.indices)
     fun moveDevice(old: String, new: String) {
         if (old != new && prefs.contains("device/$old"))
             prefs.edit().putInt("device/$new", device(old)).remove("device/$old").apply()
     }
     fun removeDevice(key: String) = prefs.edit().remove("device/$key").apply()
 
-    fun setSleeve(id: String, index: Int) {
-        require(index in sleeveNames.indices)
-        prefs.edit().putInt("record/$id", index).apply()
+    fun device(store: Shelf, profile: Profile): Int {
+        val saved = store.deviceArt(profile)
+        if (!saved.isNullOrBlank()) return deviceNames.indexOf(saved).coerceAtLeast(0)
+        val key = profile.dir.uri.toString()
+        val index = device(key)
+        if (prefs.contains("device/$key")) {
+            store.saveDeviceArt(profile, deviceNames[index])
+            removeDevice(key)
+        }
+        return index
     }
 
-    // Reserve all existing assignments first, including user-selected duplicates.
-    fun sleeves(ids: List<String>): Map<String, Int> {
-        val result = ids.associateWith { prefs.getInt("record/$it", -1) }.toMutableMap()
-        val unused = (sleeveNames.indices.toSet() - result.values.toSet()).shuffled().toMutableList()
-        val edit = prefs.edit()
-        for ((id, index) in result.toMap()) {
-            if (index in sleeveNames.indices) continue
-            val assigned = if (unused.isEmpty()) sleeveNames.indices.random() else unused.removeAt(unused.lastIndex)
-            edit.putInt("record/$id", assigned)
-            result[id] = assigned
+    fun hasLegacyChoices() = prefs.all.isNotEmpty()
+
+    fun migrate(store: Shelf) {
+        if (prefs.all.isEmpty()) return
+        for (profile in store.profiles()) {
+            device(store, profile)
+            for (record in store.records(profile)) {
+                val index = prefs.getInt("record/${record.id}", -1)
+                if (index !in sleeveNames.indices) continue
+                if (store.recordArt(record).isNullOrBlank()) {
+                    store.saveRecordArt(record, sleeveNames[index])
+                }
+                prefs.edit().remove("record/${record.id}").apply()
+            }
         }
-        edit.apply()
-        return result
+    }
+
+    fun sleeves(store: Shelf, records: List<Record>): Map<String, Int> {
+        val saved = records.associateWith { store.recordArt(it) }
+        val unused = (sleeveNames.indices.toSet() - saved.values.map { sleeveNames.indexOf(it) }.toSet())
+            .shuffled().toMutableList()
+        return saved.map { (record, id) ->
+            val known = sleeveNames.indexOf(id)
+            val index = when {
+                known >= 0 -> known
+                !id.isNullOrBlank() -> 0
+                unused.isNotEmpty() -> unused.removeAt(unused.lastIndex)
+                else -> sleeveNames.indices.random()
+            }
+            if (id.isNullOrBlank()) store.saveRecordArt(record, sleeveNames[index])
+            record.id to index
+        }.toMap()
     }
 
     companion object {

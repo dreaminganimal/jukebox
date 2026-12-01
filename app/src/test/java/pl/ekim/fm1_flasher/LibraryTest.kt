@@ -607,7 +607,35 @@ class LibraryTest {
     }
 
     @Test
+    fun firstLaunchTargetsPreparedLibraryAndOffersNoSkip() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        context.getSharedPreferences("jukebox", 0).edit()
+            .putString("libraryGuide", "content://media/external_primary/downloads/1").commit()
+        val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
+        val activity = controller.get()
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        val dialog = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        assertFalse(dialog.getButton(android.app.AlertDialog.BUTTON_NEGATIVE)?.isShown == true)
+        val proceed = dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+        assertEquals("proceed", proceed.text.toString())
+        proceed.performClick()
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        val request = org.robolectric.Shadows.shadowOf(activity).nextStartedActivityForResult
+        assertEquals(android.content.Intent.ACTION_OPEN_DOCUMENT_TREE, request.intent.action)
+        assertEquals(libraryStartUri, request.intent.getParcelableExtra(
+            android.provider.DocumentsContract.EXTRA_INITIAL_URI, android.net.Uri::class.java
+        ))
+        assertEquals("primary:Download/jukebox", android.provider.DocumentsContract.getDocumentId(libraryStartUri))
+        controller.pause().stop().destroy()
+    }
+
+    @Test
     fun waitingScreenExposesSettingsWithoutAnInstrument() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        context.getSharedPreferences("jukebox", 0).edit()
+            .putString("root", android.provider.DocumentsContract.buildTreeDocumentUri(
+                "com.android.externalstorage.documents", "primary:Download/jukebox"
+            ).toString()).commit()
         val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
         val root = controller.get().window.decorView
         fun find(v: android.view.View, label: String): android.view.View? {
@@ -849,6 +877,11 @@ class LibraryTest {
 
     @Test
     fun settingsShowsVersionAndBootloaderActionWithoutAConnectedDevice() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        context.getSharedPreferences("jukebox", 0).edit()
+            .putString("root", android.provider.DocumentsContract.buildTreeDocumentUri(
+                "com.android.externalstorage.documents", "primary:Download/jukebox"
+            ).toString()).commit()
         val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
         val activity = controller.get()
         fun textViews(v: android.view.View): List<android.widget.TextView> = when (v) {
@@ -860,8 +893,10 @@ class LibraryTest {
         views().single { it.text == "settings" }.performClick()
         val screen = views()
         val labels = screen.map { it.text.toString() }
-        assertEquals(labels.indexOf("USB diagnostics") + 1, labels.indexOf("install m-bootloader"))
-        assertEquals(labels.indexOf("open-source notices") + 1, labels.indexOf("jukebox v1.2"))
+        assertTrue(labels.contains("library folder: Downloads/jukebox"))
+        assertEquals(labels.indexOf("install m-bootloader") + 1, labels.indexOf("USB diagnostics"))
+        assertEquals(labels.indexOf("USB diagnostics") + 1, labels.indexOf("jukebox GitHub"))
+        assertEquals(labels.indexOf("settings") + 1, labels.indexOf("jukebox v${BuildConfig.VERSION_NAME}"))
         screen.single { it.text == "install m-bootloader" }.performClick()
         val dialog = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
         val message = dialog.findViewById<android.widget.TextView>(android.R.id.message).text.toString()

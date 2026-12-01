@@ -127,7 +127,7 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
             .map { dir ->
                 Profile(
                     dir,
-                    profileMetadata(dir)?.let { json(it).getString("chip") } ?: "unknown",
+                    profileMetadata(dir)?.let { json(it).optString("chip", "unknown") } ?: "unknown",
                 )
             }
             .sortedWith(compareByDescending<Profile> { usage.getLong(it.dir.uri.toString(), 0) }
@@ -148,14 +148,47 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
     }
 
     // Recover an interrupted metadata replacement. The old copy is removed only after promotion.
-    private fun profileMetadata(dir: DocumentFile): DocumentFile? {
-        val current = dir.findFile("device.json")
-        val old = dir.findFile(".jukebox-device-before.json")
-        if (current == null && old != null) {
-            check(old.renameTo("device.json")) { "Could not recover device settings." }
-            return old
+    private fun profileMetadata(dir: DocumentFile) =
+        recoverMetadata(dir, "device.json", ".jukebox-device-before.json")
+
+    private fun recoverMetadata(dir: DocumentFile, name: String, previous: String): DocumentFile? {
+        dir.findFile(name)?.let { return it }
+        return dir.findFile(previous)?.also {
+            check(it.renameTo(name)) { "Could not recover $name." }
         }
-        return current
+    }
+
+    private fun replaceMetadata(dir: DocumentFile, name: String, previous: String, obj: JSONObject) {
+        val old = recoverMetadata(dir, name, previous)
+        val staged = metadata(dir, ".jukebox-${UUID.randomUUID()}.json", obj)
+        try {
+            dir.findFile(previous)?.let { check(it.delete()) }
+            check(old == null || old.renameTo(previous)) { "Could not update $name." }
+            if (!staged.renameTo(name)) {
+                recoverMetadata(dir, name, previous)
+                error("Could not save $name.")
+            }
+            old?.delete()
+        } finally {
+            if (staged.name != name) staged.delete()
+        }
+    }
+
+    private fun recordMetadata(dir: DocumentFile) =
+        recoverMetadata(dir, "record.json", ".jukebox-record-before.json")
+
+    fun deviceArt(p: Profile) = profileMetadata(p.dir)?.let { json(it).optString("device icon") }
+
+    fun saveDeviceArt(p: Profile, id: String) {
+        val obj = profileMetadata(p.dir)?.let(::json) ?: JSONObject()
+        replaceMetadata(p.dir, "device.json", ".jukebox-device-before.json", obj.put("device icon", id))
+    }
+
+    fun recordArt(r: Record) = recordMetadata(r.dir)?.let { json(it).optString("album art") }
+
+    fun saveRecordArt(r: Record, id: String) {
+        val obj = recordMetadata(r.dir)?.let(::json) ?: JSONObject().put("id", r.id)
+        replaceMetadata(r.dir, "record.json", ".jukebox-record-before.json", obj.put("album art", id))
     }
 
     private fun checkDevice(p: Profile) {
@@ -174,20 +207,8 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
         }
         try {
             if (chip != p.chip) {
-                val old = profileMetadata(p.dir)
-                val meta = old?.let(::json) ?: JSONObject()
-                val staged = metadata(p.dir, ".jukebox-device-${UUID.randomUUID()}.json",meta.put("chip",chip))
-                try {
-                    p.dir.findFile(".jukebox-device-before.json")?.let { check(it.delete()) }
-                    check(old == null || old.renameTo(".jukebox-device-before.json")) { "Could not update device settings." }
-                    if (!staged.renameTo("device.json")) {
-                        profileMetadata(p.dir)
-                        error("Could not save the selected chip.")
-                    }
-                    old?.delete()
-                } finally {
-                    if (staged.name != "device.json") staged.delete()
-                }
+                val meta = profileMetadata(p.dir)?.let(::json) ?: JSONObject()
+                replaceMetadata(p.dir, "device.json", ".jukebox-device-before.json", meta.put("chip", chip))
             }
             val nextUri = p.dir.uri.toString()
             if (previousUri != nextUri) {
@@ -251,7 +272,7 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
             .filter { it.isDirectory }
             .map { dir ->
                 val id =
-                    dir.findFile("record.json")?.let { json(it).getString("id") }
+                    recordMetadata(dir)?.let { json(it).getString("id") }
                         ?: UUID.randomUUID().toString().also {
                             metadata(dir, "record.json", JSONObject().put("id", it))
                         }

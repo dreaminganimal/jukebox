@@ -24,6 +24,11 @@ class Jukebox : Activity() {
     private lateinit var body: LinearLayout
     private var page = ""
     private var pageBack: (() -> Unit)? = null
+    private var libraryPickerOpen = false
+    private var preparingLibrary = false
+    private var librarySetupDialog: AlertDialog? = null
+    private var librarySetupError: String? = null
+    private val needsLibrary get() = prefs.getString("root", null) == null
     private var pickerEpoch: Int? = null
     private var epoch = 0
     private var lastWaiting = ""
@@ -65,7 +70,15 @@ class Jukebox : Activity() {
         super.onCreate(state)
         window.setDecorFitsSystemWindows(false)
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        libraryPickerOpen = state?.getBoolean("libraryPickerOpen") == true
         waiting(keepCabinet = Transfer.running || Transfer.result != null)
+        prefs.getString("root", null)?.let { root ->
+            if (art.hasLegacyChoices()) {
+                reader.execute {
+                    runCatching { art.migrate(Shelf(applicationContext, Uri.parse(root))) }
+                }
+            }
+        }
     }
 
     override fun onResume() {
@@ -74,12 +87,18 @@ class Jukebox : Activity() {
         handler.post(ticker)
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("libraryPickerOpen", libraryPickerOpen)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onPause() {
         handler.removeCallbacks(ticker)
         super.onPause()
     }
 
     override fun onDestroy() {
+        librarySetupDialog?.dismiss()
         recoveryUnit?.close()
         catalogReader.shutdownNow()
         reader.shutdownNow()
@@ -126,7 +145,7 @@ class Jukebox : Activity() {
             LinearLayout.LayoutParams(0, -2, 1f),
         )
         if (back != null) head.addView(button("back", back))
-        if (id !in listOf("settings", "progress", "busy"))
+        if (!needsLibrary && id !in listOf("settings", "progress", "busy"))
             head.addView(button("settings") { settings() })
         head.setBackgroundColor(0xff503428.toInt())
         head.setPadding(dp(16),dp(3),dp(16),dp(3))
@@ -332,6 +351,11 @@ class Jukebox : Activity() {
             if (result != Transfer.action.completion) notice(result)
             return
         }
+        if (needsLibrary) {
+            waiting()
+            showLibrarySetup()
+            return
+        }
         if (reconnectUntil != 0L && SystemClock.elapsedRealtime() >= reconnectUntil) {
             if (page == "waiting") waiting()
             else {
@@ -354,7 +378,6 @@ class Jukebox : Activity() {
         }
         val recoveryDevice = instrument.recoveryDevice()
         if (page == "recoveryError" && recoveryDevice?.deviceId != failedAttachment) waiting()
-        if (page == "recoveryFolder" && recoveryDevice == null) waiting()
         if (page == "waiting" && recoveryDevice != null && (reconnectUntil == 0L || returningProduct == null)) {
             openRecovery()
             return
@@ -414,12 +437,7 @@ class Jukebox : Activity() {
 
     private fun openRecovery() {
         val device = instrument.recoveryDevice() ?: return waiting()
-        if (loadShelf() == null) {
-            base("recoveryFolder", "choose device")
-            body.addView(text("Choose your jukebox library to see your devices.", 16, grey))
-            action("choose library folder") { chooseFolder() }
-            return
-        }
+        if (loadShelf() == null) return waiting()
         base("busy", "choose device")
         CabinetSession.connecting()
         readPage({
@@ -482,13 +500,48 @@ class Jukebox : Activity() {
         return Shelf(applicationContext, Uri.parse(uri)).also { shelf = it }
     }
 
-    private fun chooseFolder() {
-        val uri =
-            prefs.getString("root", null)?.let(Uri::parse)
-                ?: DocumentsContract.buildDocumentUri(
-                    "com.android.externalstorage.documents",
-                    "primary:Download/jukebox",
-                )
+    private fun showLibrarySetup() {
+        if (libraryPickerOpen || preparingLibrary || librarySetupDialog?.isShowing == true) return
+        val prepared = prefs.getString("libraryGuide", null) != null
+        if (!prepared && librarySetupError == null) {
+            preparingLibrary = true
+            val context = applicationContext
+            catalogReader.execute {
+                val result = runCatching {
+                    prepareLibrary(context.contentResolver).also {
+                        prefs.edit().putString("libraryGuide", it.toString()).commit()
+                    }
+                }
+                runOnUiThread {
+                    preparingLibrary = false
+                    librarySetupError = result.exceptionOrNull()?.let {
+                        "Couldn't prepare $LIBRARY_PATH. Check that storage is available and try again."
+                    }
+                }
+            }
+            return
+        }
+        librarySetupDialog = AlertDialog.Builder(this)
+            .setTitle("Set up your jukebox library")
+            .setMessage(librarySetupError ?: (
+                "Backups and firmware downloads are saved in $LIBRARY_PATH for safekeeping and restoring elsewhere. " +
+                    "Setup leaves existing files untouched.\n\nTap Use this folder, then Allow."
+            ))
+            .setCancelable(false)
+            .setPositiveButton(if (prepared) "proceed" else "retry") { _, _ ->
+                librarySetupError = null
+                if (prepared) {
+                    try {
+                        chooseFolder(setup = true)
+                    } catch (e: Exception) {
+                        librarySetupError = "Couldn't open the Android folder picker. Please try again."
+                    }
+                }
+            }.show()
+    }
+
+    private fun chooseFolder(setup: Boolean = false) {
+        val uri = prefs.getString("root", null)?.let(Uri::parse) ?: libraryStartUri
         val i =
             Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
                 .putExtra(DocumentsContract.EXTRA_INITIAL_URI, uri)
@@ -497,7 +550,8 @@ class Jukebox : Activity() {
                 Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
                 Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
         )
-        startActivityForResult(i, 51)
+        startActivityForResult(i, if (setup) 53 else 51)
+        libraryPickerOpen = setup
     }
 
     @Deprecated("Platform folder picker")
@@ -512,22 +566,48 @@ class Jukebox : Activity() {
             else inspectFile(uri)
             return
         }
-        if (request != 51 || result != RESULT_OK) return
+        val setup = request == 53
+        if (setup) libraryPickerOpen = false
+        if ((!setup && request != 51) || result != RESULT_OK) return
         val uri = data?.data ?: return
-        guarded {
+        val acceptFolder = {
+            check(!setup || isDefaultLibrary(uri)) {
+                "Open Downloads → jukebox, then tap Use this folder."
+            }
             contentResolver.takePersistableUriPermission(
                 uri,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
             )
             val next = Shelf(applicationContext, uri)
-            prefs.edit().putString("root", uri.toString()).commit()
+            if (setup) {
+                // MediaStore gives a new file a unique name if the old guide still exists.
+                val guide = prefs.getString("libraryGuide", null)?.let(Uri::parse)
+                if (guide != null && next.root.findFile("jukebox.txt") != null) {
+                    runCatching {
+                        contentResolver.query(guide, arrayOf(android.provider.MediaStore.MediaColumns.DISPLAY_NAME),
+                            null, null, null)?.use { cursor ->
+                            if (cursor.moveToFirst() && cursor.getString(0) != "jukebox.txt")
+                                contentResolver.delete(guide, null, null)
+                        }
+                    }
+                }
+            }
+            prefs.edit().putString("root", uri.toString()).remove("libraryGuide").commit()
             returningProfile = null
             shelf = next
             profile = null
             if (recoveryUnit != null) deviceList()
-            else if (page == "recoveryFolder") openRecovery()
+            else if (setup) {
+                lastWaiting = ""
+                waiting()
+            }
             else if (port != null) deviceList() else settings()
         }
+        if (setup) {
+            runCatching(acceptFolder).onFailure {
+                librarySetupError = it.message ?: "Couldn't open $LIBRARY_PATH. Please try again."
+            }
+        } else guarded(acceptFolder)
     }
 
     private fun settings() {
@@ -536,16 +616,17 @@ class Jukebox : Activity() {
             "settings",
             { if (port == null && recoveryUnit == null) waiting() else if (profile != null) records() else deviceList() },
         )
-        body.addView(text("library folder", 18))
-        body.addView(
-            text(
-                prefs.getString("root", null)?.let { Uri.decode(Uri.parse(it).lastPathSegment) }
-                    ?: "Choose or create Downloads/jukebox once.",
-                15,
-                grey,
-            )
-        )
+        body.addView(text("jukebox v${BuildConfig.VERSION_NAME}", 14, grey))
+        settingsSpace()
+        val path = prefs.getString("root", null)?.let { libraryLocation(Uri.parse(it)) } ?: LIBRARY_PATH
+        body.addView(text("library folder: $path", 15, grey).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+        })
         action("choose folder") { chooseFolder() }
+        settingsSpace()
+        action("install m-bootloader", ::confirmBootloaderInstall)
+        settingsSpace()
         action("USB diagnostics") {
             val report = getSharedPreferences("diagnostics",0).getString("lastFailure",null)
             if (report == null) notice("No transfer failure recorded in this build yet.")
@@ -555,7 +636,9 @@ class Jukebox : Activity() {
                         android.content.ClipData.newPlainText("jukebox USB diagnostics",report))
                 }.show()
         }
-        action("install m-bootloader", ::confirmBootloaderInstall)
+        settingsSpace()
+        action("jukebox GitHub") { link(JUKEBOX_GITHUB) }
+        settingsSpace()
         body.addView(
             text(
                 "Firmware list from The Firmware Hub (CC BY 4.0), filtered by chip. Packages belong to their makers.",
@@ -567,7 +650,10 @@ class Jukebox : Activity() {
         action("open-source notices") {
             notice(assets.open("notices.txt").bufferedReader().use { it.readText() })
         }
-        body.addView(text("jukebox v${BuildConfig.VERSION_NAME}", 14, grey))
+    }
+
+    private fun settingsSpace() {
+        body.addView(Space(this), LinearLayout.LayoutParams(-1, dp(12)))
     }
 
     private fun confirmBootloaderInstall() {
@@ -632,7 +718,7 @@ class Jukebox : Activity() {
                     info != null && !matched -> selectRecoveryProfile(p)
                     else -> { store.selectProfile(p); profile = p; records() }
                 }
-            }.withArt(LibraryArt.devices[art.device(p.dir.uri.toString())], 58, 39).apply {
+            }.withArt(LibraryArt.devices[art.device(store, p)], 58, 39).apply {
                 isEnabled = selectable
                 if (!selectable) alpha = 0.45f
             }, LinearLayout.LayoutParams(0,-2,1f))
@@ -645,10 +731,12 @@ class Jukebox : Activity() {
         AlertDialog.Builder(this).setTitle(p.dir.name).setItems(arrayOf("edit","device icon","delete")) { _, option ->
             if (option == 0) newDevice(p)
             else if (option == 1) {
-                val key = p.dir.uri.toString()
-                pickArt("device icon", LibraryArt.deviceNames, LibraryArt.devices, art.device(key)) {
-                    art.setDevice(key, it)
-                    deviceList()
+                val store = shelf!!
+                pickArt("device icon", LibraryArt.deviceNames, LibraryArt.devices, art.device(store, p)) {
+                    guarded {
+                        store.saveDeviceArt(p, LibraryArt.deviceNames[it])
+                        deviceList()
+                    }
                 }
             }
             else AlertDialog.Builder(this).setTitle("Delete ${p.dir.name}?")
@@ -711,8 +799,11 @@ class Jukebox : Activity() {
         if (inspected != null) body.addView(text("recovery mode", 14, grey))
         action("+ new record") { catalog(null) }
         val connected = identity
-        readPage({ store.recordListing(p, connected, inspected?.imageHash) }) { (current, entries) ->
-            val sleeves = art.sleeves(entries.map { it.first.id })
+        readPage({
+            val listing = store.recordListing(p, connected, inspected?.imageHash)
+            listing to art.sleeves(store, listing.second.map { it.first })
+        }) { (listing, sleeves) ->
+            val (current, entries) = listing
             for ((r, latest) in entries) {
                 val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
                 val shown = current == r.id
@@ -795,9 +886,11 @@ class Jukebox : Activity() {
                                 records()
                             }
                         "record art" -> pickArt("record art", LibraryArt.sleeveNames, LibraryArt.sleeves,
-                            art.sleeves(listOf(r.id)).getValue(r.id)) {
-                            art.setSleeve(r.id, it)
-                            records()
+                            art.sleeves(shelf!!, listOf(r)).getValue(r.id)) {
+                            guarded {
+                                shelf!!.saveRecordArt(r, LibraryArt.sleeveNames[it])
+                                records()
+                            }
                         }
                         "backup history" -> history(r)
                         "update firmware" -> catalog(r)
