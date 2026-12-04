@@ -29,7 +29,7 @@ jukebox is an Android app for quickly and easily switching between firmware on t
 1. Get the APK from [Releases](../../releases).
 2. On an Android 13 or newer phone with USB host and MIDI support, connect one FM-1 with a data-capable USB cable.
 3. On first launch, approve access to `Downloads/jukebox` in Android’s folder picker.
-4. Create a device profile, select its flash chip generation, and tap + new record to browse the catalog or import a file.
+4. Create a device profile, select its flash chip generation, and tap "+ new record" to browse the catalog or import a file.
 
 On your first switch, jukebox saves the existing setup under the detected firmware name when available.
 
