@@ -160,7 +160,7 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
             .sortedWith(compareByDescending<Profile> { usage.getLong(it.dir.uri.toString(), 0) }
                 .thenBy { it.dir.name?.lowercase() })
 
-    fun profile(name: String, chip: String): Profile {
+    fun profile(name: String, chip: String, icon: String? = null): Profile {
         require(chip in listOf("old", "new"))
         val label = validName(name)
         val existing = devices.findFile(label)
@@ -170,7 +170,7 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
             "Device name already exists"
         }
         val dir = folder(devices, label)
-        metadata(dir, "device.json", JSONObject().put("chip", chip))
+        metadata(dir, "device.json", JSONObject().put("chip", chip).put("device icon", icon))
         return Profile(dir, chip)
     }
 
@@ -229,7 +229,7 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
         require(devices.listFiles().any { it.isDirectory && it.uri == p.dir.uri }) { "Device folder changed. Open the list again." }
     }
 
-    fun editProfile(p: Profile, name: String, chip: String): Profile {
+    fun editProfile(p: Profile, name: String, chip: String, icon: String? = null): Profile {
         checkDevice(p)
         val label = validName(name)
         require(chip in listOf("old","new"))
@@ -240,9 +240,12 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
             check(p.dir.renameTo(label)) { "Could not rename the device folder." }
         }
         try {
-            if (chip != p.chip) {
-                val meta = profileMetadata(p.dir)?.let(::json) ?: JSONObject()
-                replaceMetadata(p.dir, "device.json", ".jukebox-device-before.json", meta.put("chip", chip))
+            val current = profileMetadata(p.dir)
+            val meta = current?.let(::json) ?: JSONObject()
+            if (chip != p.chip || (icon != null && icon != meta.optString("device icon"))) {
+                meta.put("chip", chip)
+                if (icon != null) meta.put("device icon", icon)
+                replaceMetadata(p.dir, "device.json", ".jukebox-device-before.json", meta)
             }
             val nextUri = p.dir.uri.toString()
             if (previousUri != nextUri) {

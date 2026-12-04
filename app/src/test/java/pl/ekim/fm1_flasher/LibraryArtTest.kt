@@ -64,6 +64,48 @@ class LibraryArtTest {
         assertEquals(initial + (records.last().id to 4), restored)
     }
 
+    @Test fun profileFormShowsAndSavesTheChosenIcon() {
+        val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
+        val activity = controller.get()
+        val dir = java.nio.file.Files.createTempDirectory("jukebox-device-icon").toFile()
+        val root = androidx.documentfile.provider.DocumentFile.fromFile(dir)
+        val store = Shelf(activity, root)
+        Jukebox::class.java.getDeclaredField("shelf").apply { isAccessible = true }.set(activity, store)
+        val form = Jukebox::class.java.getDeclaredMethod("newDevice", Profile::class.java)
+            .apply { isAccessible = true }
+        fun views(v: View): List<View> = listOf(v) + if (v is ViewGroup)
+            (0 until v.childCount).flatMap { views(v.getChildAt(it)) } else emptyList()
+        fun choose(color: String, selected: String) {
+            val preview = views(activity.window.decorView).filterIsInstance<Button>()
+                .single { it.text.toString().startsWith("$selected  ·") }
+            assertNotNull(preview.compoundDrawablesRelative[0])
+            preview.performClick()
+            val picker = ShadowAlertDialog.getLatestAlertDialog()
+            views(picker.window!!.decorView).filterIsInstance<Button>()
+                .single { it.text == color }.performClick()
+            assertTrue(preview.text.toString().startsWith("$color  ·"))
+        }
+        form.invoke(activity, null)
+        choose("purple", "black")
+        val creating = views(activity.window.decorView)
+        creating.filterIsInstance<android.widget.EditText>().single().setText("pink")
+        creating.filterIsInstance<android.widget.RadioButton>().single { it.text == "new" }.performClick()
+        creating.filterIsInstance<Button>().single { it.text == "create device" }.performClick()
+        val created = store.profiles().single()
+        assertEquals("purple", store.deviceArt(created))
+
+        form.invoke(activity, created)
+        choose("supercolor", "purple")
+        val editing = views(activity.window.decorView)
+        editing.filterIsInstance<android.widget.EditText>().single().setText("rose")
+        editing.filterIsInstance<Button>().single { it.text == "save changes" }.performClick()
+        val reloaded = Shelf(activity, root).profiles().single()
+        assertEquals("rose", reloaded.dir.name)
+        assertEquals("new", reloaded.chip)
+        assertEquals("supercolor", store.deviceArt(reloaded))
+        controller.pause().stop().destroy()
+    }
+
     @Test fun galleryDisplaysEveryIllustrationAndSelectsByIndex() {
         val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
         val activity = controller.get()

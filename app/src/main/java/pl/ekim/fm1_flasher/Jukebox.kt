@@ -814,6 +814,21 @@ class Jukebox : Activity() {
             if (radio.text == (existing?.chip ?: recoveryUnit?.let { ChipDetector.classify(it.info.flashId).name.lowercase() })) choices.check(radio.id)
         }
         body.addView(choices)
+        body.addView(text("device icon", 17))
+        var selectedIcon = existing?.let { art.device(shelf!!, it) } ?: 0
+        lateinit var iconPicker: Button
+        fun updateIconPreview() {
+            iconPicker.text = "${LibraryArt.deviceNames[selectedIcon]}  ·  change icon"
+            iconPicker.withArt(LibraryArt.devices[selectedIcon], 58, 39)
+        }
+        iconPicker = button("") {
+            pickArt("device icon", LibraryArt.deviceNames, LibraryArt.devices, selectedIcon) { index ->
+                selectedIcon = index
+                updateIconPreview()
+            }
+        }
+        updateIconPreview()
+        body.addView(iconPicker, LinearLayout.LayoutParams(-1, -2))
         action(if (existing != null) "save changes" else if (recoveryUnit == null) "create device" else "create and pair") {
             val chip =
                 choices.findViewById<RadioButton>(choices.checkedRadioButtonId)?.text?.toString()
@@ -821,14 +836,14 @@ class Jukebox : Activity() {
             if (existing == null) {
                 val unit = recoveryUnit
                 if (unit != null) check(instrument.recoveryDevice()?.deviceId == unit.attachment) { "Device disconnected." }
-                val created = shelf!!.profile(name.text.toString(), chip)
+                val created = shelf!!.profile(name.text.toString(), chip, LibraryArt.deviceNames[selectedIcon])
                 if (unit != null) shelf!!.bind(created, unit.info)
                 shelf!!.selectProfile(created)
                 profile = created
                 records()
             } else {
                 val oldKey = existing.dir.uri.toString()
-                val edited = shelf!!.editProfile(existing,name.text.toString(),chip)
+                val edited = shelf!!.editProfile(existing, name.text.toString(), chip, LibraryArt.deviceNames[selectedIcon])
                 art.moveDevice(oldKey, edited.dir.uri.toString())
                 deviceList()
             }
