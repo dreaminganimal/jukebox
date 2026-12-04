@@ -14,7 +14,7 @@ jukebox is an Android app for quickly and easily switching between firmware on t
 ## Record Keeping
 
 - **What’s in a record?** A record keeps the backup history for one firmware setup, including its presets, songs, and projects. You can keep separate records for different setups that use the same firmware.
-- **How do I create a record?** Tap + new record to choose firmware from the catalog or import an installer or a full FM-1 backup.
+- **How do I create a record?** Tap "+ new record" to choose firmware from the catalog or import an installer or a full FM-1 backup.
 - **How do I back up or restore a record?** Tap the record marked "on device" to back it up without switching. To restore, tap another record for its latest backup or open its three-dot menu to choose an earlier one.
 - **Where are my files?** Navigate to your library folder (default `Downloads/jukebox`). `records/` holds your device profiles and backups. `firmware/` holds installers you’ve downloaded or added yourself. Copy the whole library folder to take it with you.
 
