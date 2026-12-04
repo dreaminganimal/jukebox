@@ -510,6 +510,8 @@ class LibraryTest {
         val history = store.history(live)
         assertEquals(2, history.size)
         assertEquals(42, store.readSave(history.first())[0xfd000].toInt())
+        // Simulate a pre-upgrade library: only app-private metadata links the record.
+        store.setActiveLink(pink, org.json.JSONObject())
         // A pre-upgrade restore kept just the raw product. Resolve it again on the outgoing backup.
         store.ctx.getSharedPreferences("sessions", 0).edit()
             .putString("0011223344556677.title", stock.identity.toString()).commit()
@@ -902,6 +904,99 @@ class LibraryTest {
         val message = dialog.findViewById<android.widget.TextView>(android.R.id.message).text.toString()
         assertEquals("Connect an FM-1 and select a device profile, then try again.", message)
         controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun portableMatchingAfterReinstallAndAmbiguousBackupChoice() {
+        val fixture = System.getenv("JUKEBOX_FIXTURES")
+        org.junit.Assume.assumeTrue(fixture != null)
+        val stock = FirmwarePackage.inspect(File(fixture, "stock.fwsc").readBytes())
+        val initial = ByteArray(FlashLayout.SIZE) { -1 }.also { stock.flashImage.copyInto(it) }
+        val store = library()
+        val profile = store.profile("pink", "new")
+        val first = store.create(profile, "Studio")
+        val info = DeviceDiagnostics(0xB36014L, 0x980F, FlashLayout.SIZE, "0011223344556677")
+        val prefs = store.ctx.getSharedPreferences("sessions", 0)
+        store.bind(profile, info)
+        val title = "Test firmware 1.0.0"
+        val product = stock.identity.toString()
+        store.save(first, initial, info, title, product, "Test firmware")
+        var memory = initial
+        val flash = object : RecordFlash {
+            override val flashId = info.flashId
+            override val chipKey = info.chipKey
+            override val diagnostics = info
+            override fun read(address: Int, length: Int) = memory.copyOfRange(address, address + length)
+            override fun eraseSector(address: Int) = error("Backup must not erase flash")
+            override fun programSector(address: Int, data: ByteArray) = error("Backup must not program flash")
+            override fun authorize(plan: FlashWritePlan) = error("Backup must not authorize a write plan")
+            override fun restart() = Unit
+        }
+        // A single name/version match is sufficient even after the project data changed.
+        memory = initial.copyOf().also { it[0xea000] = 31 }
+        backupConnected(store, profile, stock.identity, first, flash, liveLabel = title,
+            chooseBackup = { error("One matching record should avoid prompting") }) {}
+        assertArrayEquals(memory, store.readSave(store.history(first).first()))
+        assertEquals(first.id, store.activeLink(profile)?.getString("id"))
+        store.setActiveLink(profile, org.json.JSONObject())
+        prefs.edit().clear().commit()
+        memory = initial
+        // No app-private link. Exact verified snapshot recovers the record even with MIDI identity.
+        backupConnected(store, profile, stock.identity, first, flash,
+            chooseBackup = { error("Exact match should avoid prompting") }) {}
+        assertEquals(first.id, store.activeLink(profile)?.getString("id"))
+        prefs.edit().clear().commit()
+        memory = initial.copyOf().also { it[0xea000] = 72 }
+        backupConnected(store, profile, stock.identity, first, flash,
+            chooseBackup = { error("Portable link should avoid prompting") }) {}
+        assertArrayEquals(memory, store.readSave(store.history(first).first()))
+
+        val second = store.create(profile, "Stage")
+        store.save(second, initial, info, title, product, "Test firmware")
+        memory = initial.copyOf().also { it[0xea000] = 11 }
+        assertThrows(java.util.concurrent.CancellationException::class.java) {
+            backupConnected(store, profile, stock.identity, first, flash, liveLabel = title,
+                chooseBackup = { prompt ->
+                    assertEquals(setOf(first.id, second.id), prompt.records.map { it.id }.toSet())
+                    throw java.util.concurrent.CancellationException()
+                }) {}
+        }
+        assertEquals(2, store.records(profile).size)
+        assertEquals(4, store.history(first).size)
+        backupConnected(store, profile, stock.identity, first, flash, liveLabel = title,
+            chooseBackup = { BackupDestination(newName = "Practice") }) {}
+        val created = store.records(profile).single { it.dir.name == "Practice" }
+        assertArrayEquals(memory, store.readSave(store.history(created).single()))
+        assertEquals(created.id, store.activeLink(profile)?.getString("id"))
+        store.setActiveLink(profile, org.json.JSONObject())
+        prefs.edit().clear().commit()
+        memory = initial.copyOf().also { it[0xea000] = 53 }
+        val unmatched = "Unmatched firmware 2.0.0"
+        assertThrows(java.util.concurrent.CancellationException::class.java) {
+            backupConnected(store, profile, stock.identity, first, flash, liveLabel = unmatched,
+                chooseBackup = { prompt ->
+                    assertTrue(prompt.records.isEmpty())
+                    assertEquals("Unmatched firmware", prompt.suggestedName)
+                    throw java.util.concurrent.CancellationException()
+                }) {}
+        }
+        assertEquals(3, store.records(profile).size)
+
+    }
+
+    @Test
+    fun guideRefreshRetiresOnlyRecognizedGuides() {
+        val store = library()
+        store.put(store.root, "jukebox.txt", libraryGuide("1.3").toByteArray())
+        store.put(store.root, "jukebox (1).txt", libraryGuide("1.3").toByteArray())
+        val unrelated = "My notes".toByteArray()
+        store.put(store.root, "jukebox (2).txt", unrelated)
+        store.refreshGuide()
+        val guide = requireNotNull(store.root.findFile("jukebox.txt"))
+        assertEquals(libraryGuide(BuildConfig.VERSION_NAME), String(store.bytes(guide)))
+        assertNull(store.root.findFile("jukebox (1).txt"))
+        assertArrayEquals(unrelated, store.bytes(requireNotNull(store.root.findFile("jukebox (2).txt"))))
+        assertFalse(String(store.bytes(guide)).contains("Downloads"))
     }
 
 }

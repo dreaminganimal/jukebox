@@ -57,7 +57,7 @@ internal fun libraryGuide(version: String) = """
 
     YOUR JUKEBOX LIBRARY
 
-    $LIBRARY_PATH/
+    jukebox/
       firmware/
       records/
         <device name>/
@@ -74,3 +74,8 @@ internal fun libraryGuide(version: String) = """
     You can also copy an individual .bin backup for use with a compatible
     FM-1 restore tool.
 """.trimIndent() + "\n"
+
+
+internal fun isLibraryGuide(text: String) =
+    text.lineSequence().firstOrNull()?.startsWith("jukebox v") == true &&
+        JUKEBOX_GITHUB in text && "YOUR JUKEBOX LIBRARY" in text

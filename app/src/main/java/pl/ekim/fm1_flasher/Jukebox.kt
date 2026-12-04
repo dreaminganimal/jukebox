@@ -34,6 +34,7 @@ class Jukebox : Activity() {
     private var lastWaiting = ""
     private var failedAttachment: Int? = null
     private var recoveryUnit: RecoveryUnit? = null
+    private var backupDialog: AlertDialog? = null
     private var progressPhase: RecoveryPhase? = null
     private var returningProfile: Profile? = null
     private var returningProduct: String? = null
@@ -98,6 +99,7 @@ class Jukebox : Activity() {
     }
 
     override fun onDestroy() {
+        backupDialog?.dismiss()
         librarySetupDialog?.dismiss()
         recoveryUnit?.close()
         catalogReader.shutdownNow()
@@ -303,7 +305,59 @@ class Jukebox : Activity() {
         body.addView(text(message, 17, grey))
     }
 
+    private fun showBackupDestination(wait: RecoveryWait) {
+        val prompt = wait.backupPrompt ?: return
+        val records = prompt.records
+        if (records.isEmpty()) {
+            showBackupName(wait, prompt, wait::cancel)
+            return
+        }
+        val rows = arrayOf("+ new record", *records.map { "${it.dir.name}\n${prompt.title}" }.toTypedArray())
+        backupDialog = AlertDialog.Builder(this)
+            .setTitle("Your FM-1 is running ${prompt.title}. Choose a record for this backup.")
+            .setItems(rows) { _, index ->
+                if (index == 0) showBackupName(wait, prompt) { showBackupDestination(wait) }
+                else wait.chooseBackup(BackupDestination(record = records[index - 1]))
+            }
+            .setNegativeButton("cancel") { _, _ -> wait.cancel() }
+            .setOnCancelListener { wait.cancel() }
+            .show()
+    }
+
+    private fun showBackupName(wait: RecoveryWait, prompt: BackupPrompt, cancel: () -> Unit) {
+        val input = EditText(this).apply {
+            setSingleLine()
+            setText(prompt.suggestedName)
+            selectAll()
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Your FM-1 is running ${prompt.title}.")
+            .setMessage("Name a new record for this backup.")
+            .setView(input)
+            .setNegativeButton("cancel") { _, _ -> cancel() }
+            .setPositiveButton("proceed", null)
+            .setOnCancelListener { cancel() }
+            .create()
+        backupDialog = dialog
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            try {
+                val name = validName(input.text.toString())
+                check(!name.equals(prompt.reservedName, true) &&
+                    prompt.existingNames.none { it.equals(name, true) }) {
+                    "A record with this name already exists."
+                }
+                wait.chooseBackup(BackupDestination(newName = name))
+                dialog.dismiss()
+            } catch (e: Exception) { input.error = e.message }
+        }
+    }
+
     private fun poll() {
+        if (!Transfer.running || Transfer.recovery.phase != RecoveryPhase.BACKUP_DESTINATION) {
+            backupDialog?.dismiss()
+            backupDialog = null
+        }
         if (Transfer.running) {
             val wait = Transfer.recovery
             val phase = wait.phase
@@ -313,6 +367,7 @@ class Jukebox : Activity() {
                 progressLabel = text("")
                 body.addView(progressLabel)
                 if (phase == RecoveryPhase.MANUAL) action("proceed") { wait.proceed() }
+                if (phase == RecoveryPhase.BACKUP_DESTINATION) showBackupDestination(wait)
                 if (phase == RecoveryPhase.PAIR) action("pair and continue") { wait.paired = true }
                 if (phase == RecoveryPhase.BOOTLOADER) {
                     action("install") { wait.chooseBootloader(BootloaderChoice.INSTALL) }
@@ -579,19 +634,7 @@ class Jukebox : Activity() {
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
             )
             val next = Shelf(applicationContext, uri)
-            if (setup) {
-                // MediaStore gives a new file a unique name if the old guide still exists.
-                val guide = prefs.getString("libraryGuide", null)?.let(Uri::parse)
-                if (guide != null && next.root.findFile("jukebox.txt") != null) {
-                    runCatching {
-                        contentResolver.query(guide, arrayOf(android.provider.MediaStore.MediaColumns.DISPLAY_NAME),
-                            null, null, null)?.use { cursor ->
-                            if (cursor.moveToFirst() && cursor.getString(0) != "jukebox.txt")
-                                contentResolver.delete(guide, null, null)
-                        }
-                    }
-                }
-            }
+            val guideFailure = runCatching { next.refreshGuide() }.exceptionOrNull()
             prefs.edit().putString("root", uri.toString()).remove("libraryGuide").commit()
             returningProfile = null
             shelf = next
@@ -602,6 +645,7 @@ class Jukebox : Activity() {
                 waiting()
             }
             else if (port != null) deviceList() else settings()
+            if (guideFailure != null) notice(guideFailure.message ?: "Could not refresh the library guide.")
         }
         if (setup) {
             runCatching(acceptFolder).onFailure {

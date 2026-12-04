@@ -220,7 +220,7 @@ class Instrument(private val ctx: Context) {
     }
 }
 
-enum class RecoveryPhase { NONE, AUTOMATIC, MANUAL, CONNECTING, PAIR, BOOTLOADER }
+enum class RecoveryPhase { NONE, AUTOMATIC, MANUAL, CONNECTING, PAIR, BOOTLOADER, BACKUP_DESTINATION }
 
 internal enum class BootloaderChoice { INSTALL, IGNORE, IGNORE_ALWAYS }
 
@@ -243,6 +243,9 @@ internal object BootloaderOffer {
     }
 }
 
+internal data class BackupDestination(val record: Record? = null, val newName: String = "")
+internal data class BackupPrompt(val title: String, val records: List<Record>, val suggestedName: String, val reservedName: String, val existingNames: List<String>)
+
 class RecoveryWait {
     @Volatile var usedManual = false
         private set
@@ -252,6 +255,33 @@ class RecoveryWait {
     @Volatile var paired = false
     @Volatile var cancelled = false
     @Volatile private var bootloaderChoice: BootloaderChoice? = null
+
+    @Volatile internal var backupPrompt: BackupPrompt? = null
+        private set
+    @Volatile private var backupDestination: BackupDestination? = null
+
+    @Synchronized
+    internal fun chooseBackup(destination: BackupDestination) {
+        if (phase == RecoveryPhase.BACKUP_DESTINATION && backupDestination == null && !cancelled)
+            backupDestination = destination
+    }
+
+    internal fun awaitBackup(prompt: BackupPrompt, attached: () -> Boolean): BackupDestination {
+        backupDestination = null
+        backupPrompt = prompt
+        phase = RecoveryPhase.BACKUP_DESTINATION
+        try {
+            while (true) {
+                checkCancelled()
+                check(attached()) { "FM-1 disconnected before the backup was saved." }
+                backupDestination?.let { return it }
+                Thread.sleep(100)
+            }
+        } finally {
+            phase = RecoveryPhase.NONE
+            backupPrompt = null
+        }
+    }
 
     @Synchronized
     internal fun chooseBootloader(choice: BootloaderChoice) {
@@ -530,6 +560,9 @@ fun switchRecord(
                     }
                 }
             },
+            chooseBackup = { prompt -> wait.awaitBackup(prompt) {
+                instrument.recoveryDevice()?.deviceId == connection.attachmentId
+            } },
             report = report,
         )
     } finally {
@@ -569,7 +602,11 @@ internal fun backupRecord(
     connection.use {
         backupConnected(
             shelf, profile, identity.takeUnless { Transfer.recovery.usedManual }, record, it, label,
-            Transfer::advance, report,
+            Transfer::advance,
+            chooseBackup = { prompt -> Transfer.recovery.awaitBackup(prompt) {
+                instrument.recoveryDevice()?.deviceId == connection.attachmentId
+            } },
+            report = report,
         )
     }
 }
@@ -614,27 +651,20 @@ internal fun backupConnected(
     flash: RecordFlash,
     liveLabel: String? = null,
     milestone: (TransferMilestone) -> Unit = {},
+    chooseBackup: ((BackupPrompt) -> BackupDestination)? = null,
     report: (String) -> Unit,
 ) {
     var saved = false
     try {
         val (info, image) = readVerifiedFlash(shelf, profile, identity, flash, report)
-        val uid = requireNotNull(info.uid)
-        val latest = checkNotNull(shelf.history(record).firstOrNull()) { "The active record no longer has a backup." }
-        val sessions = shelf.ctx.getSharedPreferences("sessions", 0)
-        val belongsToUnit = latest.info.optString("unit id").equals(uid, ignoreCase = true)
-        val matches = if (identity == null) {
-            latest.info.optString("sha256").equals(platformSha256(image), ignoreCase = true)
-        } else {
-            shelf.recordListing(profile, identity).first == record.id &&
-                sessions.getString("$uid.code", null) == appFingerprint(image, info.chipKey)
-        }
-        check(belongsToUnit && matches) { "The connected firmware no longer matches this record. Reconnect and check the record list." }
-        val product = identity?.toString() ?: latest.info.optString("product").ifBlank {
-            latest.info.optString("firmware")
-        }
+        check(shelf.records(profile).any { it.id == record.id }) { "The selected record no longer exists." }
+        shelf.bind(profile, info)
+        val current = identifyCurrentRecord(shelf, profile, identity, info, image, liveLabel)
+        val product = current.product
+        val destination = prepareBackupDestination(shelf, profile, current, chooseBackup)
         report("saving verified backup")
-        shelf.save(record, image, info, liveLabel ?: latest.label, product, latest.info.optString("family"), liveLabel)
+        val backedUp = saveCurrentRecord(shelf, profile, current, image, info, liveLabel, destination)
+        rememberActive(shelf, profile, info, backedUp, current.fingerprint, product, current.title, current.family)
         saved = true
         milestone(TransferMilestone.BackupOnlySaved(product.takeIf { it.isNotBlank() }))
         report("restarting instrument")
@@ -655,6 +685,7 @@ private data class CurrentRecord(
     val family: String,
     val suggestedName: String,
     val fingerprint: String,
+    val candidates: List<Record>,
 )
 
 private fun identifyCurrentRecord(
@@ -669,50 +700,107 @@ private fun identifyCurrentRecord(
     val uid = requireNotNull(info.uid)
     val fingerprint = appFingerprint(before, info.chipKey)
     val records = shelf.records(profile)
-    val exact = if (identity == null)
-        shelf.recoveryMatch(records.map { it to shelf.history(it).firstOrNull() },
-            platformSha256(before), uid, prefs.getString("$uid.active", null))
-    else null
-    val previous = exact?.first ?:
-        records
-            .singleOrNull { it.id == prefs.getString("$uid.active", null) }
-            ?.takeIf {
-                prefs.getString("$uid.code", null) == fingerprint &&
-                    !prefs.contains("$uid.pending")
-            }
-    val previousTitle = (exact?.second?.label ?: previous?.let { prefs.getString("$uid.title", null) })
+    val labels = shelf.PackageLabels()
+    val histories = records.associateWith { runCatching { shelf.history(it) }.getOrDefault(emptyList()) }
+    val portable = shelf.activeLink(profile)?.takeIf { it.optString("unit id") == uid }
+    val rememberedId = portable?.optString("id") ?: prefs.getString("$uid.active", null)
+    val rememberedCode = portable?.optString("code") ?: prefs.getString("$uid.code", null)
+    val hash = platformSha256(before)
+    val exactMatches = histories.mapNotNull { (record, history) ->
+        history.firstOrNull {
+            it.info.optString("unit id").equals(uid, true) &&
+                it.info.optString("sha256").equals(hash, true) &&
+                runCatching { shelf.readSave(it) }.isSuccess
+        }?.let { record to labels.recognize(it) }
+    }
+    val exact = exactMatches.singleOrNull()
+    val linked = records.singleOrNull { it.id == rememberedId }?.takeIf {
+        portable?.optBoolean("pending") != true && !prefs.contains("$uid.pending") &&
+            rememberedCode != null && rememberedCode == fingerprint
+    }
+    val linkedTitle = portable?.optString("title") ?: prefs.getString("$uid.title", null)
+        ?: linked?.let { histories[it]?.firstOrNull()?.let(labels::recognize)?.label }
+    val linkedProduct = portable?.optString("product") ?: prefs.getString("$uid.product", null)
+    val competingRecord = linked != null && histories.any { (record, history) ->
+        record.id != linked?.id && history.any {
+            it.info.optString("app fingerprint") == fingerprint ||
+                (!linkedTitle.isNullOrBlank() && labels.recognize(it).label.equals(linkedTitle, true)) ||
+                (!linkedProduct.isNullOrBlank() && it.info.optString("product") == linkedProduct &&
+                    it.info.optString("app fingerprint").isBlank() &&
+                    runCatching { appFingerprint(shelf.readSave(it), info.chipKey) == fingerprint }.getOrDefault(false))
+        }
+    }
+    val previous = exact?.first ?: linked?.takeUnless { competingRecord || exactMatches.isNotEmpty() }
+    val previousTitle = (linkedTitle?.takeIf { linked != null && linked.id == previous?.id }
+        ?: exact?.second?.label)
         ?.takeUnless { it.isBlank() || it.matches(Regex("FM-1_[0-9]+")) }
     val identified = if (previousTitle == null)
         shelf.PackageLabels().match(fingerprint, info.chipKey)
     else null
-    val productBefore = identity?.toString() ?: exact?.second?.info?.optString("product")?.takeIf { it.isNotBlank() } ?: previous?.let { prefs.getString("$uid.product", null) } ?: "unknown firmware"
+    val productBefore = identity?.toString() ?: exact?.second?.info?.optString("product")?.takeIf { it.isNotBlank() } ?: previous?.let { portable?.optString("product") ?: prefs.getString("$uid.product", null) } ?: "unknown firmware"
     val catalog = Catalog(shelf)
-    val sourceTitle = previousTitle ?: liveLabel ?: identified?.first
-        ?: catalog.titleForProduct(productBefore) ?: productBefore
-    val family = (exact?.second?.info?.optString("family") ?: previous?.let { prefs.getString("$uid.family", null) })?.takeIf { it.isNotBlank() }
+    val exactTitle = exactMatches.map { it.second.label }.distinctBy { it.lowercase() }.singleOrNull()
+    val sourceTitle = previousTitle ?: liveLabel?.takeIf { titleWithoutVersion(it) != it }
+        ?: identified?.first ?: exactTitle
+        ?: catalog.titleForProduct(productBefore) ?: liveLabel ?: productBefore
+    val family = (exact?.second?.info?.optString("family") ?: previous?.let { portable?.optString("family") ?: prefs.getString("$uid.family", null) })?.takeIf { it.isNotBlank() }
         ?: identified?.second.orEmpty()
     val name = if (records.isEmpty()) {
         family.takeIf { it.isNotBlank() } ?: liveLabel?.let(::titleWithoutVersion)
             ?: catalog.nameForProduct(productBefore)
             ?: sourceTitle.takeUnless { it == "unknown firmware" }?.let(::titleWithoutVersion).orEmpty()
     } else "Saved $sourceTitle"
-    return CurrentRecord(previous, sourceTitle, productBefore, family, name, fingerprint)
+    val hasVersion = Regex("""(?i)\s+v?\d[\w.+_-]*$""").containsMatchIn(sourceTitle)
+    val candidates = if (hasVersion) histories.filterValues { history ->
+        history.any { labels.recognize(it).label.equals(sourceTitle, ignoreCase = true) }
+    }.keys.toList() else emptyList()
+    return CurrentRecord(previous, sourceTitle, productBefore, family, name, fingerprint, candidates)
+}
+
+private fun prepareBackupDestination(
+    shelf: Shelf, profile: Profile, current: CurrentRecord,
+    chooseBackup: ((BackupPrompt) -> BackupDestination)?, reservedName: String = "",
+): BackupDestination {
+    (current.record ?: current.candidates.singleOrNull())?.let { return BackupDestination(record = it) }
+    val suggest = { title: String ->
+        suggestRecordName(title) { profile.dir.findFile(it) != null || it.equals(reservedName, true) }
+    }
+    if (chooseBackup == null) return BackupDestination(newName = suggest(current.suggestedName))
+    val choice = chooseBackup(BackupPrompt(current.title, current.candidates, suggest(titleWithoutVersion(current.title)), reservedName,
+        profile.dir.listFiles().mapNotNull { it.name }))
+    if (choice.record != null) {
+        check(current.candidates.any { it.id == choice.record.id }) { "Backup destination changed." }
+    } else {
+        val name = validName(choice.newName)
+        check(!name.equals(reservedName, true) && shelf.records(profile).none { it.dir.name.equals(name, true) }) {
+            "A record with this name already exists."
+        }
+    }
+    return choice
 }
 
 private fun saveCurrentRecord(
-    shelf: Shelf,
-    profile: Profile,
-    current: CurrentRecord,
-    image: ByteArray,
-    info: DeviceDiagnostics,
-    liveLabel: String?,
-    reservedName: String = "",
+    shelf: Shelf, profile: Profile, current: CurrentRecord, image: ByteArray,
+    info: DeviceDiagnostics, liveLabel: String?, destination: BackupDestination,
 ): Record {
-    val record = current.record ?: shelf.create(
-        profile, suggestRecordName(current.suggestedName) { profile.dir.findFile(it) != null || it == reservedName },
-    )
+    val record = destination.record ?: shelf.create(profile, destination.newName)
     shelf.save(record, image, info, current.title, current.product, current.family, liveLabel)
     return record
+}
+
+private fun rememberActive(
+    shelf: Shelf, profile: Profile, info: DeviceDiagnostics, record: Record,
+    code: String, product: String, title: String, family: String, pending: Boolean = false,
+) {
+    shelf.setActiveLink(profile, org.json.JSONObject().put("unit id", info.uid)
+        .put("id", record.id).put("code", code).put("product", product)
+        .put("title", title).put("family", family).put("pending", pending))
+    if (!pending) {
+        val uid = requireNotNull(info.uid)
+        check(shelf.ctx.getSharedPreferences("sessions", 0).edit()
+            .putLong("$uid.used.${record.id}", System.currentTimeMillis())
+            .remove("$uid.pending").commit()) { "Could not finish marking the active record." }
+    }
 }
 
 private fun bootloaderPlan(shelf: Shelf, before: ByteArray, info: DeviceDiagnostics): FlashWritePlan {
@@ -749,7 +837,11 @@ internal fun installBootloaderOnly(
     connection.use {
         installBootloaderConnected(
             shelf, profile, identity.takeUnless { Transfer.recovery.usedManual }, it, label,
-            Transfer::advance, report,
+            Transfer::advance,
+            chooseBackup = { prompt -> Transfer.recovery.awaitBackup(prompt) {
+                instrument.recoveryDevice()?.deviceId == connection.attachmentId
+            } },
+            report = report,
         )
     }
 }
@@ -761,6 +853,7 @@ internal fun installBootloaderConnected(
     flash: RecordFlash,
     liveLabel: String? = null,
     milestone: (TransferMilestone) -> Unit = {},
+    chooseBackup: ((BackupPrompt) -> BackupDestination)? = null,
     report: (String) -> Unit,
 ) {
     var writing = false
@@ -775,11 +868,14 @@ internal fun installBootloaderConnected(
         val plan = bootloaderPlan(shelf, before, info)
         shelf.bind(profile, info)
         val current = identifyCurrentRecord(shelf, profile, identity, info, before, liveLabel)
+        val destination = prepareBackupDestination(shelf, profile, current, chooseBackup)
         report("saving verified backup")
-        val record = saveCurrentRecord(shelf, profile, current, before, info, liveLabel)
+        val record = saveCurrentRecord(shelf, profile, current, before, info, liveLabel, destination)
+        rememberActive(shelf, profile, info, record, current.fingerprint, current.product, current.title, current.family, pending = true)
         writing = true
         writeBootloader(flash, info, before, plan, report)
         verified = true
+        rememberActive(shelf, profile, info, record, current.fingerprint, current.product, current.title, current.family)
         val product = current.product.takeIf { it.matches(Regex("FM-1_[0-9]+")) }
         milestone(TransferMilestone.BootloaderOnlyVerified(product))
         if (product != null) {
@@ -818,6 +914,7 @@ internal fun switchConnected(
     milestone: (TransferMilestone) -> Unit = {},
     chooseBootloader: (() -> BootloaderChoice)? = null,
     restartAfterBootloader: (() -> RecordFlash)? = null,
+    chooseBackup: ((BackupPrompt) -> BackupDestination)? = null,
     report: (String) -> Unit,
 ): String {
     val prefs = shelf.ctx.getSharedPreferences("sessions", 0)
@@ -844,6 +941,7 @@ internal fun switchConnected(
             ) {
                 "Update requires the active record and its original firmware family."
             }
+        val destination = prepareBackupDestination(shelf, profile, current, chooseBackup, target.newName)
         val metadata = target.save?.info
         val savedInfo =
             metadata?.let {
@@ -895,7 +993,8 @@ internal fun switchConnected(
             }
         }
         report("saving verified backup")
-        saveCurrentRecord(shelf, profile, current, before, info, liveLabel, target.newName)
+        val outgoing = saveCurrentRecord(shelf, profile, current, before, info, liveLabel, destination)
+        rememberActive(shelf, profile, info, outgoing, current.fingerprint, current.product, current.title, current.family, pending = true)
         val backup = OutgoingBackup(uid, platformSha256(before))
         val firmwareFlash = if (bootPlan != null) {
             installingBootloader = true
@@ -942,6 +1041,8 @@ internal fun switchConnected(
                 .remove("$uid.pending")
                 .commit()
         )
+        rememberActive(shelf, profile, info, dest, appFingerprint(plan.targetImage(), info.chipKey),
+            product, title, newFamily)
         report("restarting instrument")
         firmwareFlash.restart()
         return product
@@ -953,9 +1054,13 @@ internal fun switchConnected(
         )
         if (!writing) {
             runCatching { flash.restart() }
+            if (e is java.util.concurrent.CancellationException) throw e
             throw IllegalStateException("No firmware was written. ${e.message ?: "Could not prepare the switch."}", e)
         }
-        if (verified) throw IllegalStateException("Flash verified. ${e.message ?: "Could not finish the switch."}", e)
+        if (verified) {
+            runCatching { flash.restart() }
+            throw IllegalStateException("Flash verified. ${e.message ?: "Could not finish the switch."}", e)
+        }
         throw IllegalStateException(
             "Flash verification did not finish. The outgoing backup is saved. Check the device before retrying. " + e.message,
             e,

@@ -80,6 +80,33 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
     val firmware = folder(root, "firmware")
     val devices = folder(root, "records")
 
+    fun refreshGuide() {
+        val name = "jukebox.txt"
+        val old = root.findFile(name)
+        val duplicates = root.listFiles().filter {
+            it.name?.matches(Regex("""(?i)jukebox\s*\(\d+\)\.txt""")) == true &&
+                runCatching { isLibraryGuide(String(bytes(it, 65536), Charsets.UTF_8)) }.getOrDefault(false)
+        }
+        check(old == null || isLibraryGuide(String(bytes(old, 65536), Charsets.UTF_8))) {
+            "The selected folder already contains a different jukebox.txt."
+        }
+        val content = libraryGuide(BuildConfig.VERSION_NAME).toByteArray()
+        val staged = put(root, "jukebox-guide-${UUID.randomUUID()}.txt", content)
+        val retired = "jukebox-guide-before-${UUID.randomUUID()}.txt"
+        try {
+            check(old == null || old.renameTo(retired)) { "Could not replace the library guide." }
+            check(staged.renameTo(name) && staged.name == name && bytes(staged, 65536).contentEquals(content)) {
+                "Could not verify the library guide."
+            }
+        } catch (e: Exception) {
+            staged.delete()
+            if (old?.name == retired) check(old.renameTo(name)) { "Previous guide is saved as $retired." }
+            throw e
+        }
+        old?.delete()
+        duplicates.forEach { it.delete() }
+    }
+
     fun bytes(doc: DocumentFile, limit: Int = FirmwarePackage.MAX_SIZE) =
         requireNotNull(ctx.contentResolver.openInputStream(doc.uri)).bounded(limit)
 
@@ -87,7 +114,7 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
 
     fun put(parent: DocumentFile, name: String, data: ByteArray): DocumentFile {
         check(parent.findFile(name) == null) { "File already exists: $name" }
-        val mime = if (name.endsWith(".json")) "application/json" else "application/octet-stream"
+        val mime = if (name.endsWith(".json")) "application/json" else if (name.endsWith(".txt")) "text/plain" else "application/octet-stream"
         val doc = parent.createFile(mime, name) ?: error("Cannot create $name")
         try {
             if (doc.name != name)
@@ -191,6 +218,13 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
         replaceMetadata(r.dir, "record.json", ".jukebox-record-before.json", obj.put("album art", id))
     }
 
+    fun activeLink(p: Profile) = profileMetadata(p.dir)?.let { json(it).optJSONObject("active record") }
+
+    fun setActiveLink(p: Profile, link: JSONObject) {
+        val obj = profileMetadata(p.dir)?.let(::json) ?: JSONObject()
+        replaceMetadata(p.dir, "device.json", ".jukebox-device-before.json", obj.put("active record", link))
+    }
+
     private fun checkDevice(p: Profile) {
         require(devices.listFiles().any { it.isDirectory && it.uri == p.dir.uri }) { "Device folder changed. Open the list again." }
     }
@@ -288,9 +322,10 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
     fun recordListing(p: Profile, connected: FirmwareIdentity?, recoveryHash: String? = null): Pair<String?, List<Pair<Record, Save?>>> {
         val uid = p.dir.findFile("unit.json")?.let { json(it).getString("unit id") }
         val sessions = ctx.getSharedPreferences("sessions", 0)
-        val current = sessions.getString("$uid.active", null)?.takeIf {
-            connected != null && !sessions.contains("$uid.pending") &&
-                connected.matchesProduct(sessions.getString("$uid.product", null))
+        val link = activeLink(p)?.takeIf { it.optString("unit id") == uid }
+        val current = (link?.optString("id") ?: sessions.getString("$uid.active", null))?.takeIf {
+            connected != null && link?.optBoolean("pending") != true && !sessions.contains("$uid.pending") &&
+                connected.matchesProduct(link?.optString("product") ?: sessions.getString("$uid.product", null))
         }
         val labels = PackageLabels()
         val entries = records(p).map { it to history(it).firstOrNull()?.let(labels::recognize) }
@@ -443,6 +478,7 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
                 .put("unit id", info.uid)
                 .put("loader", info.loader)
                 .put("sha256", digest)
+                .put("app fingerprint", runCatching { appFingerprint(image, info.chipKey) }.getOrNull())
                 .put("saved", now.format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")))
                 .put("captured", now.toInstant().toEpochMilli())
                 .put("tool", "jukebox ${BuildConfig.VERSION_NAME}")
