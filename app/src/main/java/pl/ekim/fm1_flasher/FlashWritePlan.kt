@@ -22,6 +22,7 @@ private constructor(
     val inputHash: String,
     val layoutChanges: Boolean,
     private val dataRanges: List<IntRange>,
+    internal val resourceRanges: List<IntRange>,
 ) {
     private val bytes = target.copyOf()
     val beforeHash = FirmwarePackage.sha256(before)
@@ -57,13 +58,14 @@ private constructor(
     companion object {
         const val STOCK_V15 = "db1642b2b6fa5c2cccb11ffd13878068bb28601678d3644049f99dc40e7edb8a"
 
-        fun create(
+        internal fun create(
             operation: FlashOperation,
             before: ByteArray,
             info: DeviceDiagnostics,
             input: ByteArray,
             inputHash: String,
             backupInfo: DeviceDiagnostics? = null,
+            externalResource: FlashResource? = null,
         ): FlashWritePlan {
             require(
                 before.size == FlashLayout.SIZE &&
@@ -78,6 +80,7 @@ private constructor(
             require(analysis.fm1Evidence && analysis.layoutValid) { "Insufficient FM-1 evidence" }
             val target = before.copyOf()
             var dataRanges = emptyList<IntRange>()
+            var resourceRanges = emptyList<IntRange>()
             when (operation) {
                 FlashOperation.MBOOT -> FlashLayout.installBoot(before, input).copyInto(target)
                 FlashOperation.STOCK_BOOT,
@@ -134,6 +137,10 @@ private constructor(
                                 analysis.regions.single { it.name == "tools_region_firmware" }
                             before.copyInto(target, code.end, code.end)
                             FlashLayout.checkApp(target, info.chipKey)
+                        }
+                        if (operation == FlashOperation.FRESH || operation == FlashOperation.UPDATE) {
+                            resourceRanges = PackageInstall(pkg, externalResource).applyResources(before, target, info.chipKey,
+                                operation == FlashOperation.UPDATE)
                         }
                     }
                 }
@@ -212,6 +219,7 @@ private constructor(
                     inputHash,
                     analysis.regions != next.regions,
                     dataRanges,
+                    resourceRanges,
                 )
             result.changedSectors.forEach(result::checkSector)
             require(

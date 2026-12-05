@@ -40,7 +40,7 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
         val u = URL(address)
         require(
             u.protocol == "https" &&
-                u.host in setOf("api.github.com", "raw.githubusercontent.com", "thefirmwarehub.com")
+                u.host in setOf("api.github.com", "raw.githubusercontent.com", "thefirmwarehub.com", "github.com")
         )
         val c = u.openConnection() as HttpURLConnection
         try {
@@ -176,7 +176,7 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
         val available = online(refresh).associateBy { it.hash }.toMutableMap()
         var invalid = 0
         for (file in
-            shelf.firmware.listFiles().filter { it.name?.endsWith(".fwsc", true) == true }) {
+            shelf.firmwareFiles().filter { it.name?.endsWith(".fwsc", true) == true }) {
             val item =
                 runCatching {
                         val pkg = FirmwarePackage.inspect(shelf.bytes(file))
@@ -280,6 +280,140 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
         return release.copy(local = file, pickedFile = true)
     }
 
+    private data class PublishedLoom(
+        val version: String,
+        val resource: Boolean,
+        val snapshot: String,
+        val bankHash: String,
+    )
+
+    private fun knownLoomReleases() = shelf.ctx.assets.open("loom/releases.tsv").bufferedReader().useLines { lines ->
+        lines.map { it.split('\t') }.associate { (version, sha, external, snapshot, bankHash) ->
+            sha to PublishedLoom(version, external == "1", snapshot, bankHash)
+        }
+    }
+
+    internal fun prepareLoomResource(
+        install: PackageInstall,
+        fetch: (String, Int, Boolean) -> ByteArray = ::download,
+    ): FlashResource? {
+        val firmware = install.firmware
+        val version = LoomRelease.parse(firmware.identity) ?: return null
+        val release = knownLoomReleases()[firmware.sha256] ?: return null
+        if (release.version != version.label || !release.resource) return null
+        val folder = shelf.folder(shelf.firmware, version.folder)
+        val name = "loom-${version.label}-res.bin"
+        val existing = folder.findFile(name)
+        val bytes = if (existing != null) shelf.bytes(existing, 0x16000)
+            else fetch("https://github.com/charlesvestal/fm1-loom/releases/download/v${version.label}/$name", 0x16000, true)
+        require(platformSha256(bytes) == "fc536ab774ee68cc22975d56d04f272d27f0e328962d1a904d5ffbacc65d8879") {
+            "The LOOM-8 resource file does not match the release."
+        }
+        val resource = install.resource(FirmwarePackage.Part(101, "res.bin", 0xab000, bytes))
+        if (existing == null) shelf.put(folder, name, bytes)
+        return resource
+    }
+
+    internal fun prepareLoomBank(
+        firmware: FirmwarePackage,
+        fetch: (String, Int, Boolean) -> ByteArray = ::download,
+    ): LoomBank? {
+        val version = LoomRelease.parse(firmware.identity) ?: return null
+        val folder = shelf.folder(shelf.firmware, version.folder)
+        val bank = folder.findFile("factory.bin")
+        val receipt = folder.findFile("factory.json")
+        val known = knownLoomReleases()[firmware.sha256]?.takeIf { it.version == version.label }
+        val limit = version.layout.capacity
+        val cached = bank?.let { shelf.bytes(it, limit) }
+        val repo = "charlesvestal/fm1-loom"
+        fun snapshot(commit: String): String {
+            require(commit.matches(Regex("[0-9a-f]{40}"))) { "Could not verify the LOOM-8 website snapshot." }
+            return "https://raw.githubusercontent.com/$repo/$commit"
+        }
+        val data = when {
+            known != null -> {
+                val bytes = cached ?: fetch("${snapshot(known.snapshot)}/samples/factory.bin", limit, true)
+                // The earlier local beta could save one of the source-built banks.
+                val earlierBeta = when (version.layout) {
+                    LoomBank.Layout.EARLY -> "a2f19523484870b119353ffaa0bfd6db538a7f2317611771fd03bf4d0e0768bf"
+                    LoomBank.Layout.CURRENT -> "ad966ce12928e24263377811387d087a3724efc5384602a491e303a1fc055d01"
+                }
+                val hash = platformSha256(bytes)
+                require(hash == known.bankHash || cached != null && version.label != "0.25" && hash == earlierBeta) {
+                    "The LOOM-8 factory bank does not match the selected release."
+                }
+                bytes
+            }
+            cached != null && receipt != null -> {
+                val meta = JSONObject(String(shelf.bytes(receipt, 4096)))
+                require(meta.optString("firmware") == firmware.sha256 &&
+                    meta.optString("bank") == platformSha256(cached)) { "The saved LOOM-8 bank no longer matches the installer." }
+                cached
+            }
+            else -> {
+                val ref = JSONObject(String(fetch("https://api.github.com/repos/$repo/git/ref/heads/gh-pages", 65536, false)))
+                val commit = ref.getJSONObject("object").getString("sha")
+                val root = snapshot(commit)
+                val packageBytes = fetch("$root/firmware/loom-${version.label}.fwsc", FirmwarePackage.MAX_SIZE, true)
+                require(platformSha256(packageBytes) == firmware.sha256) {
+                    "The LOOM-8 website package differs from the selected installer."
+                }
+                val bytes = fetch("$root/samples/factory.bin", limit, true)
+                LoomBank.factory(bytes, version.layout)
+                check(cached == null || cached.contentEquals(bytes)) {
+                    "A different factory.bin is already in ${version.folder}. Move it out and try again."
+                }
+                if (receipt == null) {
+                    shelf.put(folder, "factory.json", JSONObject().put("firmware", firmware.sha256)
+                        .put("bank", platformSha256(bytes)).put("website commit", commit).toString().toByteArray())
+                }
+                bytes
+            }
+        }
+        val parsed = LoomBank.factory(data, version.layout)
+        if (bank == null) shelf.put(folder, "factory.bin", data)
+        return parsed
+    }
+
+    internal fun prepareSoundPack(r: Release, firmware: FirmwarePackage): SoundPack? {
+        if (firmware.identity.toString() != "FM-1_123" &&
+            !r.repo.equals("HistoryOfSky/m-pyre", true)) return null
+        val authorRepo = "https://api.github.com/repos/HistoryOfSky/m-pyre/releases"
+        val pinned = r.hash == "aa6ed19b0cc13b703cfefb5fb972cb8e4f881a93894eba2d72944447e7430728"
+        val folder = shelf.folder(shelf.firmware, safeName(
+            if (pinned) "M-PYRE-1.0.3" else "M-PYRE-${r.version}"
+        ))
+        val cached = folder.findFile("soundpack.bin")
+        val metadata = folder.findFile("soundpack.json")
+        val releaseAsset = if (pinned) null else if (cached != null && metadata != null) {
+            JSONObject(String(shelf.bytes(metadata, 4096))).takeIf { it.optString("firmware") == r.hash }
+        } else {
+            val version = r.version.removePrefix("v")
+            require(version.matches(Regex("[A-Za-z0-9._+-]+"))) { "The sound pack release is unknown." }
+            val release = JSONObject(String(download("$authorRepo/tags/v$version", 512 * 1024)))
+            val assets = release.getJSONArray("assets")
+            val files = (0 until assets.length()).map(assets::getJSONObject)
+            require(files.any { it.optString("name").endsWith(".fwsc", true) &&
+                it.optString("digest") == "sha256:${r.hash}" }) { "The sound pack does not match this firmware release." }
+            files.singleOrNull { it.optString("name") == "soundpack.bin" }
+        }
+        val digest = if (pinned) "a5ce2cdc28601891dfeec3c5d58387f24ee3ee4e19901a55c429bb891f2dbd34"
+            else releaseAsset?.optString("digest")?.removePrefix("sha256:").orEmpty()
+        require(digest.matches(Regex("[0-9a-f]{64}"))) { "No verified sound pack was published for this firmware." }
+        val payload = if (cached != null) shelf.bytes(cached, SoundPack.SIZE) else {
+            val source = if (pinned)
+                "https://github.com/HistoryOfSky/m-pyre/releases/download/v1.0.3/soundpack.bin"
+            else "$authorRepo/assets/${requireNotNull(releaseAsset).getLong("id")}"
+            download(source, SoundPack.SIZE, true)
+        }
+        require(platformSha256(payload) == digest) { "The sound pack checksum does not match the release." }
+        val pack = SoundPack(payload)
+        if (cached == null) shelf.put(folder, "soundpack.bin", payload)
+        if (!pinned && metadata == null) shelf.put(folder, "soundpack.json",
+            JSONObject().put("firmware", r.hash).put("digest", "sha256:$digest").toString().toByteArray())
+        return pack
+    }
+
     fun prepare(r: Release): ByteArray =
         prepare(r) { download(it, FirmwarePackage.MAX_SIZE, true) }
 
@@ -306,13 +440,24 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
                 }
             }
         }
-        if (r.local == null || r.pickedFile) {
-            val name = safeName(if (r.pickedFile) r.local!!.name!!.substringBeforeLast('.') else r.title)
-            val existing = shelf.firmware.findFile("$name.fwsc")
+        val pkg = FirmwarePackage.inspect(data)
+        val loom = LoomRelease.parse(pkg.identity)
+        if (r.local == null || r.pickedFile || loom != null) {
+            val name = loom?.let { "loom-${it.label}" }
+                ?: safeName(if (r.pickedFile) r.local!!.name!!.substringBeforeLast('.') else r.title)
+            val folder = when {
+                loom != null -> shelf.folder(shelf.firmware, loom.folder)
+                r.hash == "aa6ed19b0cc13b703cfefb5fb972cb8e4f881a93894eba2d72944447e7430728" ->
+                    shelf.folder(shelf.firmware, "M-PYRE-1.0.3")
+                pkg.identity.toString() == "FM-1_123" || r.repo.equals("HistoryOfSky/m-pyre", true) ->
+                    shelf.folder(shelf.firmware, safeName("M-PYRE-${r.version}"))
+                else -> shelf.firmware
+            }
+            val existing = folder.findFile("$name.fwsc")
             if (existing == null || !shelf.bytes(existing).contentEquals(data)) {
                 val file = if (existing == null) "$name.fwsc" else "$name-${r.hash}.fwsc"
-                val same = shelf.firmware.findFile(file)
-                if (same == null) shelf.put(shelf.firmware, file, data)
+                val same = folder.findFile(file)
+                if (same == null) shelf.put(folder, file, data)
                 else check(shelf.bytes(same).contentEquals(data))
             }
         }

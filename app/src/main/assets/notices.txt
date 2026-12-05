@@ -293,3 +293,6 @@ The bundled files in data/ have their own terms: see data/NOTICE.md.
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+
+LOOM-8 sound banks and resources are downloaded from Charles Vestal’s project.
+Source and sample credits: https://github.com/charlesvestal/fm1-loom

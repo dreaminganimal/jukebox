@@ -7,7 +7,10 @@ private constructor(
     val sha256: String,
     val rawSize: Int,
     val flashImage: ByteArray,
+    internal val parts: List<Part>,
 ) {
+    internal data class Part(val type: Int, val name: String, val address: Long, val bytes: ByteArray)
+
     companion object {
         const val MAX_SIZE = 4 * 1024 * 1024
 
@@ -48,6 +51,7 @@ private constructor(
             }
             var flashImage: ByteArray? = null
             var hasLoader = false
+            val parts = mutableListOf<Part>()
             val ranges = mutableListOf<LongRange>()
             repeat(count) { i ->
                 val entry = decrypt(logical.copyOfRange(64 + i * 80, 144 + i * 80))
@@ -68,6 +72,10 @@ private constructor(
                 }
                 if (size > 0) ranges += offset until offset + size
                 val type = Protocol.uint(entry, 0, 2).toInt()
+                if ((type != 0 || name != "flash.bin") && (type != 100 || name != "ota.bin") && size > 0) {
+                    parts += Part(type, name, Protocol.uint(entry, 20, 4),
+                        logical.copyOfRange(offset.toInt(), (offset + size).toInt()))
+                }
                 // Auxiliary vendor entries may be encrypted and carry a plaintext CRC.
                 // The flash image and OTA loader have CRCs over their stored bytes; SHA-256 covers
                 // the whole package.
@@ -83,7 +91,10 @@ private constructor(
                     require(flashImage == null) { invalid(msg("ufw_overlap")) }
                     flashImage = logical.copyOfRange(offset.toInt(), (offset + size).toInt())
                 }
-                if (name == "ota.bin" && type == 100 && size > 0) hasLoader = true
+                if (name == "ota.bin" && type == 100 && size > 0) {
+                    require(!hasLoader) { invalid(msg("ufw_overlap")) }
+                    hasLoader = true
+                }
             }
             require(flashImage != null && hasLoader) { invalid(msg("ufw_missing_images")) }
             return FirmwarePackage(
@@ -92,6 +103,7 @@ private constructor(
                 expectedHash.lowercase(),
                 raw.size,
                 checkNotNull(flashImage),
+                parts,
             )
         }
 

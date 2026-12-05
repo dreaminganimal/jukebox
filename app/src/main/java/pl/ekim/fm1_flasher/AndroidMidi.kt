@@ -169,7 +169,7 @@ class AndroidMidi(private val manager: MidiManager?, private val main: Handler) 
                     val port = device.openOutputPort(out.portNumber) ?: error("MIDI output is busy")
                     opened += port
                     val packets = SysExAssembler {
-                        if (Protocol.identity(it)?.model == "FM-1") seen.add(out.portNumber)
+                        if (Protocol.identity(it)?.baseModel == "FM-1") seen.add(out.portNumber)
                     }
                     port.connect(
                         object : MidiReceiver() {

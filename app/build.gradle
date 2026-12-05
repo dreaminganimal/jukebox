@@ -6,7 +6,7 @@ android {
     namespace 'pl.ekim.fm1_flasher'
     buildFeatures { buildConfig true }
     compileSdk 35
-    defaultConfig { applicationId 'app.jukebox.fm1'; minSdk 33; targetSdk 35; versionCode 39; versionName '1.4' }
+    defaultConfig { applicationId 'app.jukebox.fm1'; minSdk 33; targetSdk 35; versionCode 43; versionName '1.5' }
     kotlinOptions { jvmTarget = '17' }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
 }

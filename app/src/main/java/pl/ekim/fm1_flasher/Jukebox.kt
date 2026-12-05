@@ -60,6 +60,7 @@ class Jukebox : Activity() {
                 try {
                     poll()
                 } catch (e: Exception) {
+                    ErrorLog.record(this@Jukebox, "USB", "checking the connection", e)
                     waiting(e.message ?: "Connection unavailable.")
                 }
                 cabinet?.invalidate()
@@ -392,7 +393,9 @@ class Jukebox : Activity() {
                 is TransferMilestone.BootloaderOnlyVerified -> milestone.product
                 null -> identity?.toString()
             }
-            reconnectUntil = SystemClock.elapsedRealtime() + 20000
+            val reconnectWindow = if ((milestone as? TransferMilestone.FlashVerified)?.usedMidi == true)
+                PACKAGE_MIDI_RECONNECT_MS else 20_000L
+            reconnectUntil = SystemClock.elapsedRealtime() + reconnectWindow
             lastProbe = 0
             when (milestone) {
                 is TransferMilestone.FlashVerified ->
@@ -481,6 +484,8 @@ class Jukebox : Activity() {
                             }
                         }
                         .onFailure {
+                            if (returningProfile == null) ErrorLog.record(this, "USB MIDI", "identifying the FM-1", it,
+                                "USB %04x:%04x".format(current.usb.vendorId, current.usb.productId))
                             waiting((it.message ?: "FM-1 identity unavailable.") +
                                 "\n\nIf this is your FM-1 and it has m-bootloader, hold REC while powering on to open it in recovery mode.",
                                 keepCabinet = reconnectUntil != 0L)
@@ -516,6 +521,8 @@ class Jukebox : Activity() {
                 waiting()
                 return@readPage
             }
+            ErrorLog.record(this, "USB", "identifying the FM-1 in download mode", failure,
+                "USB %04x:%04x".format(device.vendorId, device.productId))
             failedAttachment = device.deviceId
             CabinetSession.disconnected()
             base("recoveryError", "choose device")
@@ -671,13 +678,13 @@ class Jukebox : Activity() {
         settingsSpace()
         action("install m-bootloader", ::confirmBootloaderInstall)
         settingsSpace()
-        action("USB diagnostics") {
-            val report = getSharedPreferences("diagnostics",0).getString("lastFailure",null)
-            if (report == null) notice("No transfer failure recorded in this build yet.")
-            else AlertDialog.Builder(this).setTitle("last transfer failure").setMessage(report)
+        action("error log") {
+            val report = ErrorLog.latest(this)
+            if (report == null) notice("No errors recorded yet.")
+            else AlertDialog.Builder(this).setTitle("most recent error").setMessage(report)
                 .setNegativeButton("close",null).setPositiveButton("copy"){ _,_ ->
                     getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(
-                        android.content.ClipData.newPlainText("jukebox USB diagnostics",report))
+                        android.content.ClipData.newPlainText("jukebox error log",report))
                 }.show()
         }
         settingsSpace()
@@ -860,8 +867,10 @@ class Jukebox : Activity() {
         val connected = identity
         readPage({
             val listing = store.recordListing(p, connected, inspected?.imageHash)
-            listing to art.sleeves(store, listing.second.map { it.first })
-        }) { (listing, sleeves) ->
+            val current = listing.second.firstOrNull { it.first.id == listing.first }?.first
+            Triple(listing, art.sleeves(store, listing.second.map { it.first }),
+                current?.let { store.activeRecordDetail(p, it, inspected?.imageHash) })
+        }) { (listing, sleeves, currentDetail) ->
             val (current, entries) = listing
             for ((r, latest) in entries) {
                 val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
@@ -880,7 +889,9 @@ class Jukebox : Activity() {
                     button("⋯") { menu(r, shown) }
                         .apply { contentDescription = "Options for ${r.dir.name}" }
                 )
-                libraryCard(row, latest?.let { "${it.label}   ·   ${date(it.time)}" })
+                val detail = if (shown && currentDetail != null) currentDetail
+                    else latest?.let { it.label to it.time }
+                libraryCard(row, detail?.let { (title, time) -> time?.let { "$title   ·   ${date(it)}" } ?: title })
             }
         }
     }
@@ -1235,12 +1246,20 @@ class Jukebox : Activity() {
         val id = identity
         val recovery = recoveryUnit
         val store = requireNotNull(shelf)
-        require(if (recovery != null) instrument.recoveryDevice()?.deviceId == recovery.attachment
-            else unit != null && id != null && instrument.single()?.endpoint == unit.endpoint) {
-            "FM-1 disconnected. Reconnect and choose a profile."
+        val attached = if (recovery != null) instrument.recoveryDevice()?.deviceId == recovery.attachment
+            else unit != null && id != null && instrument.single()?.endpoint == unit.endpoint
+        if (!attached) {
+            val failure = IllegalStateException("FM-1 disconnected. Reconnect and choose a profile.")
+            ErrorLog.record(this, "USB", "starting ${action.title}", failure)
+            throw failure
         }
         val engine = instrument
-        Transfer.launch(applicationContext, action) { report ->
+        val detail = buildString {
+            append("chip ${p.chip} · ${id ?: "download mode"}")
+            target?.release?.let { append(" · ${it.title} · ${it.product} · sha256 ${it.hash.take(16)}") }
+            if (target?.update == true) append(" · update")
+        }
+        Transfer.launch(applicationContext, action, detail) { report ->
             recovery.use {
                 when (action) {
                     TransferAction.SWITCH ->

@@ -17,3 +17,14 @@ https://github.com/JetBrains/kotlin
 Firmware list: The Firmware Hub — https://thefirmwarehub.com
 CC BY 4.0, https://creativecommons.org/licenses/by/4.0/
 jukebox filters entries by device compatibility, groups versions and merges local packages. Each creator retains their firmware rights. Online packages are retrieved from their publishers.
+
+The resource planner follows FM1Kit's RES1 format and SloppyLoops' MRS1
+flash mapping. JIANT's Bluetooth status and M-PYRE's sound-pack transfer
+use their documented editor protocols. The two-stage USB MIDI transfer
+adapts the MIT-licensed FM-1 Flasher FlashSession (bfede50).
+
+The LOOM-8 bank uploader follows Charles Vestal’s documented sample-bank format
+and MIDI protocol. The APK stores only release identifiers, snapshot commits and
+checksums. The verified factory banks are fetched from the author's archived
+website snapshots, and the separate 909 resource is fetched from its tagged
+release. Source and sample credits: https://github.com/charlesvestal/fm1-loom.

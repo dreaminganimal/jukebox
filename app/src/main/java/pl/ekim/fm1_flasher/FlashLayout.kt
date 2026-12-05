@@ -317,8 +317,13 @@ object FlashLayout {
                     regions.any { it.name == "VM" && it.address == 0xBA000 } &&
                         regions.any { it.name == "SEQ64" && it.address == 0xDA000 } &&
                         regions.any { it.name == "BTIF" && it.address == 0xEC000 }
+                // LOOM-8 0.19+ extends the stock-style FM-1 application by four sectors.
+                val extendedStock = protected == 0x97000 &&
+                    regions.any { it.name == "VM" && it.address == 0x97000 && it.length == 0x52000 } &&
+                    regions.any { it.name == "BTIF" && it.address == 0xe9000 && it.length == 0x1000 } &&
+                    regions.any { it.name == "USR" && it.address == 0xea000 && it.length == 0x12000 }
                 require(identity == null || identity.first == "fm1")
-                fm1 = fm1 || stock || v16
+                fm1 = fm1 || stock || v16 || extendedStock
                 valid = true
             }
             .onFailure {

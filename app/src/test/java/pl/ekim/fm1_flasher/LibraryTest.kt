@@ -896,8 +896,8 @@ class LibraryTest {
         val screen = views()
         val labels = screen.map { it.text.toString() }
         assertTrue(labels.contains("library folder: Downloads/jukebox"))
-        assertEquals(labels.indexOf("install m-bootloader") + 1, labels.indexOf("USB diagnostics"))
-        assertEquals(labels.indexOf("USB diagnostics") + 1, labels.indexOf("jukebox GitHub"))
+        assertEquals(labels.indexOf("install m-bootloader") + 1, labels.indexOf("error log"))
+        assertEquals(labels.indexOf("error log") + 1, labels.indexOf("jukebox GitHub"))
         assertEquals(labels.indexOf("settings") + 1, labels.indexOf("jukebox v${BuildConfig.VERSION_NAME}"))
         screen.single { it.text == "install m-bootloader" }.performClick()
         val dialog = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()

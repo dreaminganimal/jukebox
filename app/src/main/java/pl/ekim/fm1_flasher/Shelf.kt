@@ -80,6 +80,9 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
     val firmware = folder(root, "firmware")
     val devices = folder(root, "records")
 
+    internal fun firmwareFiles() =
+        firmware.listFiles().flatMap { if (it.isDirectory) it.listFiles().toList() else listOf(it) }
+
     fun refreshGuide() {
         val name = "jukebox.txt"
         val old = root.findFile(name)
@@ -338,6 +341,20 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
             .thenByDescending { sessions.getLong("$uid.used.${it.first.id}", it.second?.time ?: 0L) })
     }
 
+    internal fun activeRecordDetail(p: Profile, record: Record, recoveryHash: String?): Pair<String, Long?>? {
+        if (recoveryHash != null) {
+            val exact = history(record).firstOrNull { it.info.optString("sha256") == recoveryHash } ?: return null
+            return PackageLabels().recognize(exact).label to exact.time
+        }
+        val uid = boundUid(p) ?: return null
+        val link = activeLink(p)?.takeIf { it.optString("id") == record.id && it.optString("unit id") == uid }
+        val sessions = ctx.getSharedPreferences("sessions", 0)
+        val title = link?.optString("title")?.takeIf { it.isNotBlank() }
+            ?: sessions.getString("$uid.title", null)?.takeIf { it.isNotBlank() } ?: return null
+        val matching = history(record).firstOrNull { it.label == title }
+        return title to matching?.time
+    }
+
     internal fun recoveryMatch(
         entries: List<Pair<Record, Save?>>, hash: String, uid: String?, last: String?,
     ): Pair<Record, Save>? {
@@ -369,7 +386,7 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
             val known = ctx.getSharedPreferences("packages", 0)
             val labels = mutableMapOf<String, Pair<String, String>>()
             val hashes = mutableMapOf<String, String>()
-            for (file in firmware.listFiles().sortedBy { it.name }) {
+            for (file in firmwareFiles().sortedBy { it.name }) {
                 val name = file.name ?: continue
                 if (!name.endsWith(".fwsc", true)) continue
                 runCatching {
