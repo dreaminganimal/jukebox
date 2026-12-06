@@ -306,10 +306,12 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
         }
     }
 
+    private val stagedDuplicate = Regex("""\.jukebox-duplicate-[0-9a-f-]{36}""")
+
     fun records(profile: Profile) =
         profile.dir
             .listFiles()
-            .filter { it.isDirectory }
+            .filter { it.isDirectory && !stagedDuplicate.matches(it.name.orEmpty()) }
             .map { dir ->
                 val id =
                     recordMetadata(dir)?.let { json(it).getString("id") }
@@ -374,6 +376,43 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
         val id = UUID.randomUUID().toString()
         metadata(dir, "record.json", JSONObject().put("id", id))
         return Record(dir, id)
+    }
+
+    fun duplicateName(profile: Profile, record: Record): String {
+        val original = record.dir.name.orEmpty().ifBlank { "record" }
+        var suffix = 2
+        while (true) {
+            val tail = " $suffix"
+            val name = original.take(90 - tail.length).trimEnd() + tail
+            if (profile.dir.findFile(name) == null) return name
+            suffix++
+        }
+    }
+
+    fun duplicate(profile: Profile, record: Record, name: String): Record {
+        val label = validName(name)
+        require(profile.dir.findFile(label) == null) { "A record with this name already exists." }
+        val id = UUID.randomUUID().toString()
+        val staged = profile.dir.createDirectory(".jukebox-duplicate-$id")
+            ?: error("Cannot create the duplicate record.")
+        try {
+            val original = recordMetadata(record.dir)?.let(::json) ?: JSONObject()
+            metadata(staged, "record.json", original.put("id", id))
+            for (snapshot in history(record)) {
+                val filename = requireNotNull(snapshot.file.name)
+                put(staged, filename, readSave(snapshot))
+                if (snapshot.info.optLong("captured", 0) <= 0)
+                    snapshot.info.put("captured", snapshot.time)
+                metadata(staged, filename.substringBeforeLast('.') + ".json", snapshot.info)
+            }
+            check(profile.dir.findFile(label) == null && staged.renameTo(label) && staged.name == label) {
+                "Could not finish the duplicate record. Check that its name is available."
+            }
+            return Record(staged, id)
+        } catch (failure: Exception) {
+            staged.delete()
+            throw failure
+        }
     }
 
     // One index per library read, so newly added and removed packages are reflected on reopening.

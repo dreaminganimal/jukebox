@@ -17,31 +17,53 @@ internal class PackageInstall(val firmware: FirmwarePackage, externalResource: F
         val direct = listOfNotNull(externalResource).toMutableList()
         val midi = mutableListOf<FirmwarePackage.Part>()
         for (part in firmware.parts) {
+            val format = part.magic
             when {
-                part.type == 101 && part.name == "res.bin" -> direct += resource(part)
-                (part.type == 200 || part.type == 201) && part.address == 0L && (
-                    part.type == 200 && part.isNamed("bt.bin", "JBT1") ||
-                        part.type == 201 && part.isNamed("c2.bin", "JBC2")
-                    ) -> {
-                    val length = Protocol.uint(part.bytes, 4, 4)
-                    val crc = CRC32().apply { update(part.bytes, 32, part.bytes.size - 32) }.value
-                    require(length == (part.bytes.size - 32).toLong() &&
-                        Protocol.uint(part.bytes, 8, 4) == crc) { "The ${part.name} checksum is invalid." }
+                part.address == 0L && part.name in vendorMetadata[part.type].orEmpty() -> Unit
+                part.type == 101 && (format == "MRS1" || format == "RES1" && part.address != 0L) ->
+                    direct += resource(part)
+                else -> {
+                    // Keep the existing integrity checks for these known formats.
+                    // Other embedded sections can use the same updater path.
+                    if (format == "JBT1" || format == "JBC2") {
+                        val bytes = part.bytes
+                        require(bytes.size > 32 && Protocol.uint(bytes, 4, 4) == (bytes.size - 32).toLong() &&
+                            CRC32().apply { update(bytes, 32, bytes.size - 32) }.value == Protocol.uint(bytes, 8, 4)) {
+                            "The ${part.name} checksum is invalid."
+                        }
+                    }
                     midi += part
                 }
-                part.address == 0L && part.name in vendorMetadata[part.type].orEmpty() -> Unit
-                else -> error("This package contains an unsupported section: ${part.name} (type ${part.type}).")
             }
         }
-        require(direct.size <= 1 && midi.distinctBy { it.type }.size == midi.size) {
-            "The firmware package has duplicate resource sections."
+        require(direct.size <= 1) { "The firmware package has duplicate direct resources." }
+        if (midi.isNotEmpty()) {
+            require(isFeluccaUpdater(firmware.updater)) {
+                "The package needs an unsupported MIDI updater for ${midi.joinToString { it.name }}."
+            }
         }
         resources = direct
         midiParts = midi
     }
 
-    private fun FirmwarePackage.Part.isNamed(file: String, magic: String) =
-        name == file && bytes.size > 32 && bytes.decodeToString(0, 4) == magic
+    val needsBluetoothCheck get() = midiParts.any { it.magic == "JBT1" }
+
+    private val FirmwarePackage.Part.magic
+        get() = if (bytes.size >= 4) bytes.decodeToString(0, 4) else ""
+
+    // The Felucca-family stage-one loader validates both headers and the family
+    // signature. FlashSession also checks the identity on the actual MIDI connection.
+    private fun isFeluccaUpdater(updater: ByteArray): Boolean {
+        if (updater.size < 0x88 ||
+            Protocol.uint(updater, 4, 4) != 0x20L ||
+            Protocol.uint(updater, 8, 4) != (updater.size - 0x20).toLong() ||
+            updater[12] != 0x41.toByte() ||
+            Protocol.uint(updater, 0x28, 4) != 0x01c0a800L ||
+            Protocol.uint(updater, 0x24, 4) !in 1L..0x14000L) return false
+        return FirmwarePackage.crc16(updater, 2, 32) == Protocol.uint(updater, 0, 2).toInt() &&
+            FirmwarePackage.crc16(updater, 34, 64) == Protocol.uint(updater, 32, 2).toInt() &&
+            updater.decodeToString(0x48, 0x88).contains("FELUCCA-LOADER-1")
+    }
 
     internal fun resource(part: FirmwarePackage.Part): FlashResource {
         val bytes = part.bytes
@@ -90,19 +112,18 @@ internal class PackageInstall(val firmware: FirmwarePackage, externalResource: F
         for (part in midiParts) {
             // The firmware's INFO check verifies the Bluetooth segment's own build and CRC.
             // Other sections must appear in the verified full readback.
-            if (part.type == 200 && bluetoothVerified) continue
-            val found = image.indexOfBytes(part.bytes)
-            check(found >= FlashLayout.BOOT_END && found + part.bytes.size <= FlashLayout.FACTORY) {
+            if (part.magic == "JBT1" && bluetoothVerified) continue
+            check(image.containsInstalledPart(part.bytes)) {
                 "The updater finished but jukebox could not verify ${part.name} in the full flash."
             }
         }
     }
 
-    private fun ByteArray.indexOfBytes(needle: ByteArray): Int {
-        for (offset in FlashLayout.BOOT_END..FlashLayout.FACTORY - needle.size) {
-            if (needle.indices.all { this[offset + it] == needle[it] }) return offset
+    private fun ByteArray.containsInstalledPart(part: ByteArray): Boolean {
+        for (offset in FlashLayout.BOOT_END..FlashLayout.FACTORY - part.size) {
+            if (this[offset] == part[0] && part.indices.all { this[offset + it] == part[it] }) return true
         }
-        return -1
+        return false
     }
 
     private companion object {

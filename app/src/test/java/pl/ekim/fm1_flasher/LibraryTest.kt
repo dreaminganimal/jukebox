@@ -21,6 +21,108 @@ class LibraryTest {
     }
 
     @Test
+    fun duplicateCopiesSavedHistoryAndArtworkWithoutChangingTheActiveRecord() {
+        val shelf = library()
+        val profile = shelf.profile("device", "old")
+        val original = shelf.create(profile, "Live Beats")
+        val info = DeviceDiagnostics(0x856014L, 0x980f, FlashLayout.SIZE, "0011223344556677")
+        shelf.bind(profile, info)
+        val first = ByteArray(FlashLayout.SIZE)
+        val second = first.copyOf().also { it[0] = 1 }
+        shelf.save(original, first, info, "Felucca v1.0", "FM-1_910", "Felucca")
+        shelf.save(original, second, info, "Felucca v1.1", "FM-1_911", "Felucca")
+        shelf.saveRecordArt(original, "saffron")
+        shelf.ctx.getSharedPreferences("sessions", 0).edit()
+            .putString("${info.uid}.active", original.id).putString("${info.uid}.product", "FM-1_911")
+            .commit()
+
+        assertEquals("Live Beats 2", shelf.duplicateName(profile, original))
+        val copy = shelf.duplicate(profile, original, "Live Beats 2")
+        assertEquals("Live Beats 3", shelf.duplicateName(profile, original))
+        assertNotEquals(original.id, copy.id)
+        assertEquals("saffron", shelf.recordArt(copy))
+        val sourceSaves = shelf.history(original)
+        val copySaves = shelf.history(copy)
+        assertEquals(2, copySaves.size)
+        for ((a, b) in sourceSaves.zip(copySaves)) {
+            assertEquals(a.time, b.time)
+            assertEquals(a.file.name, b.file.name)
+            assertNotEquals(a.file.uri, b.file.uri)
+            assertEquals(a.info.toString(), b.info.toString())
+            assertArrayEquals(shelf.readSave(a), shelf.readSave(b))
+        }
+        assertEquals(original.id, shelf.recordListing(profile, FirmwareIdentity("FM-1", "911")).first)
+        assertTrue(copy.dir.delete())
+        assertEquals(2, shelf.history(original).size)
+    }
+
+    @Test
+    fun duplicateDialogReturnsToOptionsOnCancelAndRecordsOnSuccess() {
+        val store = library()
+        val profile = store.profile("white", "new")
+        val original = store.create(profile, "Live Beats")
+        val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
+        val activity = controller.get()
+        fun field(name: String) = Jukebox::class.java.getDeclaredField(name).apply { isAccessible = true }
+        field("shelf").set(activity, store)
+        field("profile").set(activity, profile)
+        val reader = field("reader").get(activity) as java.util.concurrent.ExecutorService
+        val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+        fun drainLibraryRead() {
+            reader.submit {}.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            main.idle()
+        }
+        fun latestDialog() = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        fun chooseDuplicate() {
+            val options = latestDialog()
+            val list = options.listView
+            assertEquals("duplicate", list.adapter.getItem(1))
+            list.performItemClick(list.getChildAt(1), 1, list.adapter.getItemId(1))
+            main.idle()
+            assertFalse(options.isShowing)
+            assertEquals("duplicate record", org.robolectric.Shadows.shadowOf(latestDialog()).title)
+        }
+        try {
+            Jukebox::class.java.getDeclaredMethod("records", String::class.java)
+                .apply { isAccessible = true }.invoke(activity, null)
+            drainLibraryRead()
+            Jukebox::class.java.getDeclaredMethod("menu", Record::class.java, Boolean::class.javaPrimitiveType)
+                .apply { isAccessible = true }.invoke(activity, original, false)
+            chooseDuplicate()
+            latestDialog().getButton(android.app.AlertDialog.BUTTON_NEGATIVE).performClick()
+            main.idle()
+            assertEquals("Live Beats", org.robolectric.Shadows.shadowOf(latestDialog()).title)
+            assertEquals(listOf("Live Beats"), store.records(profile).map { it.dir.name })
+
+            chooseDuplicate()
+            latestDialog().getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+            main.idle()
+            drainLibraryRead()
+            drainLibraryRead()
+            assertFalse(latestDialog().isShowing)
+            assertEquals("records", field("page").get(activity))
+            val visible = arrayListOf<android.view.View>()
+            activity.window.decorView.findViewsWithText(visible, "Live Beats 2", android.view.View.FIND_VIEWS_WITH_TEXT)
+            assertTrue(visible.any { (it as? android.widget.Button)?.text == "Live Beats 2" })
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun duplicateOfADamagedBackupNeverExposesAnIncompleteRecord() {
+        val shelf = library()
+        val profile = shelf.profile("device", "new")
+        val original = shelf.create(profile, "Live Beats")
+        val info = DeviceDiagnostics(0xB36014L, 0x980f, FlashLayout.SIZE, "0011223344556677")
+        val save = shelf.save(original, ByteArray(FlashLayout.SIZE), info, "Firmware", "FM-1_015", "Stock")
+        File(requireNotNull(save.file.uri.path)).writeBytes(byteArrayOf(0))
+        assertThrows(IllegalArgumentException::class.java) { shelf.duplicate(profile, original, "Live Beats 2") }
+        assertEquals(listOf(original.id), shelf.records(profile).map { it.id })
+        assertNull(profile.dir.findFile("Live Beats 2"))
+    }
+
+    @Test
     fun pickedFirmwareIsCachedWithoutOverwritingAnotherPackage() {
         val fixtures = System.getenv("JUKEBOX_FIXTURES")
         org.junit.Assume.assumeTrue(fixtures != null)

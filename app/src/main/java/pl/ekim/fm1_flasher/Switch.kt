@@ -208,10 +208,7 @@ class Instrument(private val ctx: Context) {
                     }, report)
                     midi.open(next)
                 },
-                report = { _, percent ->
-                    report(if (percent < 0) "starting the firmware’s MIDI updater"
-                        else "installing firmware components over USB MIDI · $percent%")
-                },
+                report = report,
                 validate = { endpoint ->
                     val attached = single()
                     check(attached?.endpoint == endpoint && usb.deviceList.values.size == 1) {
@@ -223,12 +220,12 @@ class Instrument(private val ctx: Context) {
             val next = single() ?: error("The FM-1 disconnected after the updater finished.")
             port = next
             identity = installed
-            if (plan.midiParts.any { it.type == 200 }) {
+            if (plan.needsBluetoothCheck) {
                 report("verifying the firmware’s Bluetooth component")
                 btVerified = midi.open(port).use { link ->
-                    val status = EditorMidi(link).request(1, timeout = 2500, attempts = 3)
-                    val n = status.size
-                    n >= 10 && status[n - 10] == 0x58.toByte() && status[n - 9] == 1.toByte() &&
+                    val status = runCatching { EditorMidi(link).request(1, timeout = 2500, attempts = 3) }.getOrNull()
+                    val n = status?.size ?: 0
+                    status != null && n >= 10 && status[n - 10] == 0x58.toByte() && status[n - 9] == 1.toByte() &&
                         status[n - 8] == 1.toByte() && status[n - 7] == 0x43.toByte() &&
                         status[n - 6] == 2.toByte() && status[n - 3] == 0x59.toByte()
                 }

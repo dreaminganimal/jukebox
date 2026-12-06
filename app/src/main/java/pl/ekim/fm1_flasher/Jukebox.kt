@@ -3,6 +3,7 @@ package pl.ekim.fm1_flasher
 import android.app.*
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.*
@@ -857,7 +858,7 @@ class Jukebox : Activity() {
         }
     }
 
-    private fun records() {
+    private fun records(revealId: String? = null) {
         val p = profile ?: return deviceList()
         base("records", p.dir.name ?: "records", ::deviceList)
         val store = shelf!!
@@ -892,6 +893,9 @@ class Jukebox : Activity() {
                 val detail = if (shown && currentDetail != null) currentDetail
                     else latest?.let { it.label to it.time }
                 libraryCard(row, detail?.let { (title, time) -> time?.let { "$title   ·   ${date(it)}" } ?: title })
+                if (r.id == revealId) {
+                    row.post { row.requestRectangleOnScreen(Rect(0, 0, row.width, row.height)) }
+                }
             }
         }
     }
@@ -938,13 +942,13 @@ class Jukebox : Activity() {
         DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(t))
 
     private fun menu(r: Record, current: Boolean) {
-        val opts = mutableListOf("rename", "backup history")
+        val opts = mutableListOf("rename", "duplicate", "backup history")
         if (current) opts += "update firmware"
         opts += "record art"
         opts += "delete record"
         AlertDialog.Builder(this)
             .setTitle(r.dir.name)
-            .setItems(opts.toTypedArray()) { _, i ->
+            .setItems(opts.toTypedArray()) { dialog, i ->
                 guarded {
                     when (opts[i]) {
                         "rename" ->
@@ -955,6 +959,19 @@ class Jukebox : Activity() {
                                 if (n != r.dir.name) check(r.dir.renameTo(n)) { "Rename failed." }
                                 records()
                             }
+                        "duplicate" -> {
+                            val store = requireNotNull(shelf)
+                            val selected = requireNotNull(profile)
+                            dialog.dismiss()
+                            nameDialog(
+                                "duplicate record", store.duplicateName(selected, r), "duplicate",
+                                onDismissWithoutSubmit = { menu(r, current) },
+                            ) { name ->
+                                readPage({ store.duplicate(selected, r, name) }, "Duplicating record…") { copy ->
+                                    records(revealId = copy.id)
+                                }
+                            }
+                        }
                         "record art" -> pickArt("record art", LibraryArt.sleeveNames, LibraryArt.sleeves,
                             art.sleeves(shelf!!, listOf(r)).getValue(r.id)) {
                             guarded {
@@ -985,7 +1002,7 @@ class Jukebox : Activity() {
     }
 
     private fun history(r: Record) {
-        base("history", r.dir.name.orEmpty(), ::records)
+        base("history", r.dir.name.orEmpty(), { records() })
         val store = shelf!!
         readPage({ store.history(r).map(store.PackageLabels()::recognize) }) { saves ->
             if (saves.isEmpty()) body.addView(text("No complete backups yet.", 16, grey))
@@ -1001,9 +1018,11 @@ class Jukebox : Activity() {
         title: String,
         initial: String,
         positive: String,
+        onDismissWithoutSubmit: (() -> Unit)? = null,
         done: (String) -> Unit,
     ) {
         val token = epoch
+        var submitted = false
         val dialog = AlertDialog.Builder(this)
         val input =
             EditText(dialog.context).apply {
@@ -1015,9 +1034,15 @@ class Jukebox : Activity() {
             .setView(input)
             .setNegativeButton("cancel", null)
             .setPositiveButton(positive) { _, _ ->
+                submitted = true
                 guarded {
                     check(epoch == token) { "Connection changed. Choose the device again." }
                     done(validName(input.text.toString()))
+                }
+            }
+            .setOnDismissListener {
+                if (!submitted && epoch == token && !isFinishing && !isDestroyed) {
+                    onDismissWithoutSubmit?.invoke()
                 }
             }
             .show()
@@ -1026,7 +1051,7 @@ class Jukebox : Activity() {
     private fun catalog(update: Record?, query: String = "", refreshing: Boolean = false) {
         val p = profile!!
         val store = shelf!!
-        base("catalog", if (update == null) "new record" else "update firmware", ::records)
+        base("catalog", if (update == null) "new record" else "update firmware", { records() })
         if (update == null) action("from file", ::pickFile)
         body.addView(text(if (refreshing) "Refreshing firmware list…" else "Reading firmware library…", 16, grey))
         val token = epoch
@@ -1065,7 +1090,7 @@ class Jukebox : Activity() {
     }
 
     private fun browse(all: List<Release>, update: Record?, status: String, query: String, needsRetry: Boolean) {
-        base("catalog", if (update == null) "new record" else "update firmware", ::records)
+        base("catalog", if (update == null) "new record" else "update firmware", { records() })
         if (update == null) action("from file", ::pickFile)
         val search =
             EditText(this).apply {
@@ -1148,7 +1173,7 @@ class Jukebox : Activity() {
 
     private fun newRecordName(name: String, detail: String, done: (String) -> Unit) {
         val suggested = suggestRecordName(name) { profile!!.dir.findFile(it) != null }
-        nameDialog("new record · $detail", suggested, "create and load", done)
+        nameDialog("new record · $detail", suggested, "create and load", done = done)
     }
 
     private fun chooseRelease(v: Release, update: Record?) {

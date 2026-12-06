@@ -3,7 +3,7 @@ package pl.ekim.fm1_flasher
 // Adapted from ekim’s MIT-licensed FM-1 Flasher, credited in notices/android-fm1-flasher.md.
 internal class FlashSession(
     private val reconnect: (Endpoint, Boolean) -> MidiConnection,
-    private val report: (String, Int) -> Unit,
+    private val report: (String) -> Unit,
     private val pause: (Long) -> Unit = { Thread.sleep(it) },
     private val now: () -> Long = { android.os.SystemClock.elapsedRealtime() },
     private val validate: (Endpoint) -> Unit = {},
@@ -35,9 +35,8 @@ internal class FlashSession(
             check(current.matchesProduct(expectedCurrent.toString()) && current.baseModel == image.identity.model) {
                 failed(msg("flash_identity_changed"))
             }
-            var twoPassLoader = current.isLoader && current.version == "900"
             if (!current.isLoader) {
-                report(msg("flash_stage_verify"), -1)
+                report("starting the firmware’s MIDI updater")
                 serve(link, image, Protocol.VERIFIED, 15_000, started)
                 pause(3000)
                 val previous = link.endpoint
@@ -50,11 +49,8 @@ internal class FlashSession(
                 check(expectedLoaderVersion == null || loader.version == expectedLoaderVersion) {
                     "The updater reopened as $loader instead of ota-FM-1_$expectedLoaderVersion."
                 }
-                twoPassLoader = loader.version == "900"
             }
-            // A directly connected loader may validate and request the image twice (MBOOT).
-            // Bytes served are not evidence of bytes written in that mode.
-            report(msg(if (twoPassLoader) "flash_stage_verify" else "flash_stage_write"), if (twoPassLoader) -1 else 0)
+            report("installing components over USB MIDI · 0%")
             serve(link, image, Protocol.FINISHED, 180_000, started)
             pause(1500)
             val previous = link.endpoint
@@ -67,7 +63,6 @@ internal class FlashSession(
                 failed(msg("flash_identity_mismatch", installed, image.identity))
             }
             validate(link.endpoint)
-            report(msg("flash_midi_completed", installed), 100)
             return installed
         } finally {
             link.close()
@@ -84,7 +79,8 @@ internal class FlashSession(
         val covered = if (terminal == Protocol.FINISHED) BooleanArray(image.logical.size) else null
         var coveredBytes = 0
         var requests = 0
-        var lastPercent = -1
+        var lastPercent = 0
+        var finishing = false
         while (now() - lastRequest < idleMs && now() - started < MAX_SESSION_MS) {
             val message = link.receive(500) ?: continue
             val request = Protocol.request(message) ?: continue
@@ -93,6 +89,7 @@ internal class FlashSession(
                     failed(msg("flash_stage_unexpected"))
                 }
                 link.send(Protocol.response(request, "success\u0000".encodeToByteArray()))
+                if (covered != null && !finishing) report("finishing MIDI install…")
                 return
             }
             check(request.length in 1..Protocol.MAX_DATA && request.address <= image.logical.size &&
@@ -102,15 +99,20 @@ internal class FlashSession(
             validate(link.endpoint)
             link.send(Protocol.response(request, image.logical.copyOfRange(start, start + request.length)))
             requests++
-            if (covered != null) {
+            if (covered != null && !finishing) {
                 val end = start + request.length
                 for (index in start until end) {
                     if (!covered[index]) { covered[index] = true; coveredBytes++ }
                 }
-                val percent = (coveredBytes * 100L / image.logical.size).toInt().coerceAtMost(99)
-                if (percent != lastPercent) {
+                val percent = (coveredBytes * 100L / image.logical.size).toInt()
+                // Some loaders skip unused package bytes and reread payload bytes before finishing.
+                // Near the end, unique bytes served can no longer describe the remaining work.
+                if (percent >= 98) {
+                    finishing = true
+                    report("finishing MIDI install…")
+                } else if (percent != lastPercent) {
                     lastPercent = percent
-                    report(msg("flash_progress", percent), percent)
+                    report("installing components over USB MIDI · $percent%")
                 }
             }
             lastRequest = now()

@@ -46,10 +46,33 @@ class PackageInstallTest {
     }
 
     @Test
-    fun midiUpdaterCanReconnectAfterLongAndroidPrompts() {
+    fun choralRootUsesTheSameMidiRouteAndRequiresTheExtraInReadback() {
+        val raw = fixture("choralroot-0.46.fwsc")
+        val pkg = FirmwarePackage.inspect(raw)
+        val install = PackageInstall(pkg)
+        assertTrue(install.needsMidi)
+        assertFalse(install.needsBluetoothCheck)
+        val extra = install.midiParts.single()
+        assertEquals("res2.bin", extra.name)
+        val source = System.getenv("JUKEBOX_FIXTURES")
+        assumeNotNull(source)
+        val stock = FirmwarePackage.inspect(File(source, "stock.fwsc").readBytes())
+        val before = ByteArray(FlashLayout.SIZE) { 0xff.toByte() }.also { stock.flashImage.copyInto(it) }
+        val info = DeviceDiagnostics(0x856014L, 0x980f, FlashLayout.SIZE, "0011223344556677")
+        val partial = FlashWritePlan.create(FlashOperation.FRESH, before, info, raw, pkg.sha256).targetImage()
+        assertArrayEquals(before.copyOf(FlashLayout.BOOT_END), partial.copyOf(FlashLayout.BOOT_END))
+        assertThrows(IllegalStateException::class.java) { install.checkMidiComponents(partial, true) }
+        extra.bytes.copyInto(partial, 0xdc000)
+        install.checkMidiComponents(partial, false)
+    }
+
+    @Test
+    fun midiUpdaterFinishesAfterRepeatedReadsAndLongAndroidPrompts() {
         val packageImage = FirmwarePackage.inspect(fixture("jiant-V10.8.82.fwsc"))
         var time = 0L
         var switches = 0
+        val updates = mutableListOf<String>()
+        val finishing = "finishing MIDI install…"
         fun link(id: Int, product: String, terminal: Long?) = object : MidiConnection {
             override val endpoint = Endpoint(id, "USB-$id", id.toLong())
             private val replies = ArrayDeque<ByteArray>()
@@ -61,7 +84,16 @@ class PackageInstallTest {
                     fun request(address: Long, length: Int) = Protocol.frame(
                         0x30, byteArrayOf(0) + Protocol.little(address, 4) + Protocol.little(length.toLong(), 3),
                     )
-                    replies.add(request(0, 32))
+                    if (terminal == Protocol.FINISHED) {
+                        val firstPassBytes = packageImage.logical.size * 99 / 100
+                        for (start in 0 until firstPassBytes step Protocol.MAX_DATA) {
+                            replies.add(request(start.toLong(), minOf(Protocol.MAX_DATA, firstPassBytes - start)))
+                        }
+                        repeat(1000) { replies.add(request(0, Protocol.MAX_DATA)) }
+                        replies.add(request(firstPassBytes.toLong(), Protocol.MAX_DATA))
+                    } else {
+                        replies.add(request(0, 32))
+                    }
                     replies.add(request(terminal, 8))
                 }
             }
@@ -77,7 +109,7 @@ class PackageInstallTest {
                 if (loader) link(2, "ota-FM-1_900", Protocol.FINISHED)
                 else link(3, "FM-1_909", null)
             },
-            report = { _, _ -> },
+            report = { updates.add(it) },
             pause = { time += it },
             now = { time },
             expectedLoaderVersion = "900",
@@ -85,6 +117,10 @@ class PackageInstallTest {
         assertEquals(packageImage.identity,
             session.flash(packageImage, link(1, "FM-1_909", Protocol.VERIFIED), packageImage.identity))
         assertEquals(2, switches)
+        assertTrue(updates.contains("installing components over USB MIDI · 97%"))
+        assertFalse(updates.any { it.endsWith("98%") || it.endsWith("99%") })
+        assertEquals(1, updates.count { it == finishing })
+        assertEquals(finishing, updates.last())
     }
 
     @Test

@@ -8,6 +8,7 @@ private constructor(
     val rawSize: Int,
     val flashImage: ByteArray,
     internal val parts: List<Part>,
+    internal val updater: ByteArray,
 ) {
     internal data class Part(val type: Int, val name: String, val address: Long, val bytes: ByteArray)
 
@@ -50,7 +51,7 @@ private constructor(
                 invalid(msg("ufw_list_crc"))
             }
             var flashImage: ByteArray? = null
-            var hasLoader = false
+            var updater: ByteArray? = null
             val parts = mutableListOf<Part>()
             val ranges = mutableListOf<LongRange>()
             repeat(count) { i ->
@@ -92,11 +93,11 @@ private constructor(
                     flashImage = logical.copyOfRange(offset.toInt(), (offset + size).toInt())
                 }
                 if (name == "ota.bin" && type == 100 && size > 0) {
-                    require(!hasLoader) { invalid(msg("ufw_overlap")) }
-                    hasLoader = true
+                    require(updater == null) { invalid(msg("ufw_overlap")) }
+                    updater = logical.copyOfRange(offset.toInt(), (offset + size).toInt())
                 }
             }
-            require(flashImage != null && hasLoader) { invalid(msg("ufw_missing_images")) }
+            require(flashImage != null && updater != null) { invalid(msg("ufw_missing_images")) }
             return FirmwarePackage(
                 FirmwareIdentity("FM-1", product.substringAfter('_')),
                 logical,
@@ -104,6 +105,7 @@ private constructor(
                 raw.size,
                 checkNotNull(flashImage),
                 parts,
+                checkNotNull(updater),
             )
         }
 
