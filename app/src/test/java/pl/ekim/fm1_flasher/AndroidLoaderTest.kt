@@ -15,8 +15,10 @@ class AndroidLoaderTest {
         val lostJump: Boolean = false,
         val invalidSample: Boolean = false,
         val memory: ByteArray? = null,
+        val loaderAddress: Int = 0x01C20000,
     ) : ScsiTransport, Closeable {
         val queries = mutableListOf<Int>()
+        val restartAddresses = mutableListOf<Int>()
         val erased = mutableListOf<Int>()
         val programmed = mutableListOf<Int>()
         var uidByte: Byte = 1
@@ -40,11 +42,17 @@ class AndroidLoaderTest {
                     "WL82    ".toByteArray().copyInto(data, 8)
                     "UBOOT1.00       ".toByteArray().copyInto(data, 16)
                 }
-                0xFB06 -> check(output.size in 1..512)
-                0xFB08 -> if (lostJump) throw IOException("jump status missing")
+                0xFB06 -> {
+                    check(output.size in 1..512)
+                    if (!rom) restartAddresses += java.nio.ByteBuffer.wrap(cdb, 2, 4).int
+                }
+                0xFB08 -> {
+                    if (!rom) restartAddresses += java.nio.ByteBuffer.wrap(cdb, 2, 4).int
+                    if (lostJump) throw IOException("jump status missing")
+                }
                 0xFC40 -> {
                     "MFLR".toByteArray().copyInto(data, 2)
-                    java.nio.ByteBuffer.wrap(data, 10, 4).putInt(0x01C20000)
+                    java.nio.ByteBuffer.wrap(data, 10, 4).putInt(loaderAddress)
                     data[14] = 2
                 }
                 0xFC0A -> {
@@ -77,6 +85,37 @@ class AndroidLoaderTest {
             }
             return data
         }
+    }
+
+    @Test
+    fun restartUsesTheRamSlotOppositeTheRunningLoader() {
+        val slotA = 0x01C20000
+        val slotB = 0x01C28000
+        for ((running, expected) in listOf(slotA to slotB, slotB to slotA)) {
+            val bus = Session(false, lostJump = true, loaderAddress = running)
+            UsbBootConnection(bus).use { it.restart() }
+            assertEquals(listOf(0xFC40, 0xFB06, 0xFB08), bus.queries)
+            assertEquals(listOf(expected, expected), bus.restartAddresses)
+            assertTrue(bus.closed)
+        }
+    }
+
+    @Test
+    fun bootloaderReconnectWaitsForRecoveryToDetachAndMidiToStayPresent() {
+        val reconnect = BootloaderReconnect(12)
+        val first = Endpoint(3, "/dev/bus/usb/001/013", 1)
+        val second = first.copy(generation = 2)
+        assertFalse(reconnect.ready(first, recoveryAttached = true, now = 0))
+        assertFalse(reconnect.ready(first, recoveryAttached = true, now = 800))
+        assertFalse(reconnect.ready(first, recoveryAttached = false, now = 900))
+        assertFalse(reconnect.ready(first, recoveryAttached = false, now = 1399))
+        assertTrue(reconnect.ready(first, recoveryAttached = false, now = 1400))
+        assertFalse(reconnect.ready(null, recoveryAttached = false, now = 1500))
+        assertFalse(reconnect.ready(first, recoveryAttached = false, now = 2000))
+        assertFalse(reconnect.ready(second, recoveryAttached = false, now = 2499))
+        assertTrue(reconnect.ready(second, recoveryAttached = false, now = 2999))
+        reconnect.reset()
+        assertFalse(reconnect.ready(second, recoveryAttached = false, now = 3500))
     }
 
     @Test

@@ -36,10 +36,13 @@ class Jukebox : Activity() {
     private var failedAttachment: Int? = null
     private var recoveryUnit: RecoveryUnit? = null
     private var backupDialog: AlertDialog? = null
+    private var installerPrompt: AlertDialog? = null
+    private var shownManualMessage: String? = null
     private var progressPhase: RecoveryPhase? = null
     private var returningProfile: Profile? = null
     private var returningProduct: String? = null
     private var reconnectUntil = 0L
+    private var bootloaderReconnect: BootloaderReconnect? = null
     private var probing = false
     private var lastProbe = 0L
     private var port: UsbMidi? = null
@@ -97,10 +100,12 @@ class Jukebox : Activity() {
 
     override fun onPause() {
         handler.removeCallbacks(ticker)
+        bootloaderReconnect?.reset()
         super.onPause()
     }
 
     override fun onDestroy() {
+        installerPrompt?.dismiss()
         backupDialog?.dismiss()
         librarySetupDialog?.dismiss()
         recoveryUnit?.close()
@@ -314,16 +319,35 @@ class Jukebox : Activity() {
             showBackupName(wait, prompt, wait::cancel)
             return
         }
-        val rows = arrayOf("+ new record", *records.map { "${it.dir.name}\n${prompt.title}" }.toTypedArray())
-        backupDialog = AlertDialog.Builder(this)
-            .setTitle("Your FM-1 is running ${prompt.title}. Choose a record for this backup.")
-            .setItems(rows) { _, index ->
+        val builder = AlertDialog.Builder(this)
+        val rows = listOf("+ new record") + records.map { "${it.dir.name}\n${prompt.title}" }
+        val list = ListView(builder.context).apply {
+            id = android.R.id.list
+            divider = null
+            val message = TextView(context).apply {
+                text = "Your FM-1 is running ${prompt.title}."
+                textSize = 16f
+                setPadding(dp(24), dp(8), dp(24), dp(12))
+            }
+            addHeaderView(message, null, false)
+            adapter = ArrayAdapter(context, android.R.layout.select_dialog_item, rows)
+        }
+        val dialog = builder
+            .setTitle("Choose a record for this backup")
+            .setView(list)
+            .setNegativeButton("cancel") { _, _ -> wait.cancel() }
+            .setOnCancelListener { wait.cancel() }
+            .create()
+        list.setOnItemClickListener { _, _, position, _ ->
+            val index = position - list.headerViewsCount
+            if (index >= 0) {
+                dialog.dismiss()
                 if (index == 0) showBackupName(wait, prompt) { showBackupDestination(wait) }
                 else wait.chooseBackup(BackupDestination(record = records[index - 1]))
             }
-            .setNegativeButton("cancel") { _, _ -> wait.cancel() }
-            .setOnCancelListener { wait.cancel() }
-            .show()
+        }
+        backupDialog = dialog
+        dialog.show()
     }
 
     private fun showBackupName(wait: RecoveryWait, prompt: BackupPrompt, cancel: () -> Unit) {
@@ -333,8 +357,8 @@ class Jukebox : Activity() {
             selectAll()
         }
         val dialog = AlertDialog.Builder(this)
-            .setTitle("Your FM-1 is running ${prompt.title}.")
-            .setMessage("Name a new record for this backup.")
+            .setTitle("Name a new record for this backup")
+            .setMessage("Your FM-1 is running ${prompt.title}.")
             .setView(input)
             .setNegativeButton("cancel") { _, _ -> cancel() }
             .setPositiveButton("proceed", null)
@@ -355,37 +379,83 @@ class Jukebox : Activity() {
         }
     }
 
+    private fun manualDownloadDialog(wait: RecoveryWait, message: String): AlertDialog {
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Enter download mode")
+            .setMessage(message)
+            .setNegativeButton("cancel") { _, _ -> wait.cancel() }
+            .setOnCancelListener { wait.cancel() }
+            .setPositiveButton("proceed", null)
+            .show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { wait.proceed() }
+        return dialog
+    }
+
+    private fun bootloaderOfferDialog(wait: RecoveryWait): AlertDialog {
+        val choices = listOf(
+            "install" to BootloaderChoice.INSTALL,
+            "ignore" to BootloaderChoice.IGNORE,
+            "ignore always" to BootloaderChoice.IGNORE_ALWAYS,
+        )
+        return AlertDialog.Builder(this)
+            .setTitle("Install m-bootloader 2.4?")
+            .setItems(choices.map { it.first }.toTypedArray()) { _, index ->
+                wait.chooseBootloader(choices[index].second)
+            }
+            .setNegativeButton("cancel") { _, _ -> wait.cancel() }
+            .setOnCancelListener { wait.cancel() }
+            .show()
+    }
+
     private fun poll() {
-        if (!Transfer.running || Transfer.recovery.phase != RecoveryPhase.BACKUP_DESTINATION) {
+        val running = Transfer.running
+        val wait = Transfer.recovery
+        val phase = wait.phase
+        if (!running || progressPhase != phase) {
+            installerPrompt?.dismiss()
+            installerPrompt = null
+            shownManualMessage = null
+        }
+        if (!running || phase != RecoveryPhase.BACKUP_DESTINATION) {
             backupDialog?.dismiss()
             backupDialog = null
         }
-        if (Transfer.running) {
-            val wait = Transfer.recovery
-            val phase = wait.phase
+        if (running) {
             if (page != "progress" || progressPhase != phase) {
                 progressPhase = phase
                 base("progress", Transfer.action.title)
                 progressLabel = text("")
                 body.addView(progressLabel)
-                if (phase == RecoveryPhase.MANUAL) action("proceed") { wait.proceed() }
-                if (phase == RecoveryPhase.BACKUP_DESTINATION) showBackupDestination(wait)
-                if (phase == RecoveryPhase.PAIR) action("pair and continue") { wait.paired = true }
-                if (phase == RecoveryPhase.BOOTLOADER) {
-                    action("install") { wait.chooseBootloader(BootloaderChoice.INSTALL) }
-                    action("ignore") { wait.chooseBootloader(BootloaderChoice.IGNORE) }
-                    action("ignore always") { wait.chooseBootloader(BootloaderChoice.IGNORE_ALWAYS) }
+                when (phase) {
+                    RecoveryPhase.MANUAL -> {
+                        val message = wait.manualMessage
+                        shownManualMessage = message
+                        installerPrompt = manualDownloadDialog(wait, message)
+                    }
+                    RecoveryPhase.BOOTLOADER -> installerPrompt = bootloaderOfferDialog(wait)
+                    RecoveryPhase.BACKUP_DESTINATION -> showBackupDestination(wait)
+                    RecoveryPhase.PAIR -> {
+                        action("pair and continue") { wait.paired = true }
+                        action("cancel") { wait.cancel() }
+                    }
+                    else -> Unit
                 }
-                if (phase == RecoveryPhase.MANUAL || phase == RecoveryPhase.PAIR || phase == RecoveryPhase.BOOTLOADER)
-                    action("cancel") { wait.cancel() }
             }
-            val message = Transfer.message
-            progressLabel?.text = message
+            if (phase == RecoveryPhase.MANUAL) {
+                val message = wait.manualMessage
+                if (message != shownManualMessage) {
+                    shownManualMessage = message
+                    installerPrompt?.setMessage(message)
+                }
+            }
+            progressLabel?.text = Transfer.message
             return
         }
         Transfer.result?.let { result ->
             Transfer.result = null
             val milestone = Transfer.milestone
+            bootloaderReconnect = (milestone as? TransferMilestone.BootloaderOnlyVerified)
+                ?.attachmentId?.let(::BootloaderReconnect)
             returningProfile = profile
             returningProduct = when (milestone) {
                 is TransferMilestone.FlashVerified -> milestone.product
@@ -398,15 +468,14 @@ class Jukebox : Activity() {
                 PACKAGE_MIDI_RECONNECT_MS else 20_000L
             reconnectUntil = SystemClock.elapsedRealtime() + reconnectWindow
             lastProbe = 0
-            when (milestone) {
-                is TransferMilestone.FlashVerified ->
-                    waiting("Flash verified. Waiting for the FM-1 to reconnect…", keepCabinet = true)
-                is TransferMilestone.BackupOnlySaved ->
-                    waiting("Backup saved. Waiting for the FM-1 to reconnect…", keepCabinet = true)
-                is TransferMilestone.BootloaderOnlyVerified ->
-                    waiting("m-bootloader verified. Waiting for the FM-1 to reconnect…", keepCabinet = true)
-                else -> waiting(keepCabinet = true)
+            val completed = when (milestone) {
+                is TransferMilestone.FlashVerified -> "flash verified."
+                is TransferMilestone.BackupOnlySaved -> "backup saved."
+                is TransferMilestone.BootloaderOnlyVerified -> "m-bootloader verified."
+                else -> null
             }
+            if (completed == null) waiting(keepCabinet = true)
+            else waiting("$completed\nwaiting for the FM-1 to reconnect…", keepCabinet = true)
             if (result != Transfer.action.completion) notice(result)
             return
         }
@@ -428,6 +497,10 @@ class Jukebox : Activity() {
             waiting()
         }
         val current = instrument.single()
+        val midiReady = bootloaderReconnect?.let { pending ->
+            pending.ready(current?.endpoint, instrument.recoveryStillAttached(pending.attachmentId),
+                SystemClock.elapsedRealtime())
+        } ?: true
         if (port != null && current?.endpoint != port?.endpoint) {
             port = null
             identity = null
@@ -437,7 +510,8 @@ class Jukebox : Activity() {
         }
         val recoveryDevice = instrument.recoveryDevice()
         if (page == "recoveryError" && recoveryDevice?.deviceId != failedAttachment) waiting()
-        if (page == "waiting" && recoveryDevice != null && (reconnectUntil == 0L || returningProduct == null)) {
+        if (page == "waiting" && recoveryDevice != null &&
+            (reconnectUntil == 0L || (returningProduct == null && bootloaderReconnect == null))) {
             openRecovery()
             return
         }
@@ -449,6 +523,7 @@ class Jukebox : Activity() {
         if (
             page != "waiting" ||
                 probing ||
+                !midiReady ||
                 current == null ||
                 SystemClock.elapsedRealtime() - lastProbe < 4000
         )
@@ -476,6 +551,7 @@ class Jukebox : Activity() {
                             returningProfile = null
                             returningProduct = null
                             reconnectUntil = 0
+                            bootloaderReconnect = null
                             CabinetSession.connected()
                             guarded {
                                 if (returning != null) {
@@ -539,6 +615,7 @@ class Jukebox : Activity() {
             returningProfile = null
             returningProduct = null
             reconnectUntil = 0
+            bootloaderReconnect = null
             CabinetSession.connected(unit.info.uid?.let { OutgoingBackup(it, unit.imageHash) })
             deviceList()
         }

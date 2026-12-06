@@ -158,9 +158,13 @@ class LibraryTest {
         }, pause = {
             if (++pauses == 200 || pauses == 201) wait.proceed()
             if (pauses < 200) assertEquals(0, attempts)
-        }, prompt = prompts::add)
+        }, prompt = { missing ->
+            prompts.add(missing)
+            if (missing) "Still waiting." else "Enter download mode."
+        })
         assertEquals("FM-1", device)
         assertEquals(listOf(false, true), prompts)
+        assertEquals("Still waiting.", wait.manualMessage)
         assertTrue(wait.usedManual)
         wait.cancel()
         assertThrows(java.util.concurrent.CancellationException::class.java) { wait.finishWait() }
@@ -170,6 +174,131 @@ class LibraryTest {
         automatic.cancel()
         automatic.checkCancelled()
         assertFalse(automatic.usedManual)
+    }
+
+    @Test
+    fun installerPopupsKeepManualRetryOpenAndOfferAllBootloaderChoices() {
+        val running = Transfer::class.java.getDeclaredField("running").apply { isAccessible = true }
+        val recovery = Transfer::class.java.getDeclaredField("recovery").apply { isAccessible = true }
+        val originalWait = Transfer.recovery
+        val wait = RecoveryWait()
+        val message = RecoveryWait::class.java.getDeclaredField("manualMessage").apply { isAccessible = true }
+        val proceed = RecoveryWait::class.java.getDeclaredField("proceedRequested").apply { isAccessible = true }
+        running.setBoolean(Transfer, true)
+        recovery.set(Transfer, wait)
+        val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
+        val activity = controller.get()
+        val poll = Jukebox::class.java.getDeclaredMethod("poll").apply { isAccessible = true }
+        val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+        try {
+            wait.phase = RecoveryPhase.MANUAL
+            message.set(wait, "Turn the FM-1 on while holding REC.")
+            poll.invoke(activity)
+            val manual = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+            assertEquals("Enter download mode", org.robolectric.Shadows.shadowOf(manual).title)
+            val manualProceed = manual.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+            assertEquals("proceed", manualProceed.text)
+            manualProceed.performClick()
+            main.idle()
+            assertTrue(proceed.getBoolean(wait))
+            message.set(wait, "Still waiting for the FM-1 in download mode.")
+            poll.invoke(activity)
+            assertSame(manual, org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog())
+            assertTrue(manual.isShowing)
+            assertEquals(wait.manualMessage, manual.findViewById<android.widget.TextView>(android.R.id.message).text)
+
+            wait.phase = RecoveryPhase.BOOTLOADER
+            poll.invoke(activity)
+            assertFalse(manual.isShowing)
+            val boot = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+            assertEquals("Install m-bootloader 2.4?", org.robolectric.Shadows.shadowOf(boot).title)
+            val choices = boot.listView.adapter
+            assertEquals(listOf("install", "ignore", "ignore always"), (0 until choices.count).map(choices::getItem))
+            val cancel = boot.getButton(android.app.AlertDialog.BUTTON_NEGATIVE)
+            assertEquals("cancel", cancel.text)
+            cancel.performClick()
+            main.idle()
+            assertTrue(wait.cancelled)
+            assertFalse(boot.isShowing)
+        } finally {
+            controller.pause().stop().destroy()
+            recovery.set(Transfer, originalWait)
+            running.setBoolean(Transfer, false)
+        }
+    }
+
+    @Test
+    fun backupDialogsPutLongFirmwareNamesInTheBodyAndKeepRecordChoices() {
+        val store = library()
+        val profile = store.profile("pink", "new")
+        val first = store.create(profile, "First")
+        val second = store.create(profile, "Second")
+        val firmware = "Long Firmware Name for a Very Small Display 2026.12"
+        val description = "Your FM-1 is running $firmware."
+        val wait = RecoveryWait()
+        wait.phase = RecoveryPhase.BACKUP_DESTINATION
+        val prompt = BackupPrompt(firmware, listOf(first, second), firmware, "", emptyList())
+        RecoveryWait::class.java.getDeclaredField("backupPrompt").apply { isAccessible = true }.set(wait, prompt)
+        val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
+        val activity = controller.get()
+        val showBackup = Jukebox::class.java.getDeclaredMethod("showBackupDestination", RecoveryWait::class.java)
+            .apply { isAccessible = true }
+        val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+        fun latest() = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        fun picker() = latest().findViewById<android.widget.ListView>(android.R.id.list)
+        try {
+            showBackup.invoke(activity, wait)
+            val initial = latest()
+            assertEquals("Choose a record for this backup", org.robolectric.Shadows.shadowOf(initial).title)
+            val list = picker()
+            assertEquals(description, (list.adapter.getView(0, null, list) as android.widget.TextView).text)
+            assertFalse(list.adapter.isEnabled(0))
+            assertEquals("+ new record", list.adapter.getItem(1))
+            list.performItemClick(list.getChildAt(1), 1, list.adapter.getItemId(1))
+
+            val name = latest()
+            assertFalse(initial.isShowing)
+            assertEquals("Name a new record for this backup", org.robolectric.Shadows.shadowOf(name).title)
+            assertEquals(description, name.findViewById<android.widget.TextView>(android.R.id.message).text)
+            name.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).performClick()
+            main.idle()
+            assertFalse(wait.cancelled)
+            val reopened = picker()
+            reopened.performItemClick(reopened.getChildAt(3), 3, reopened.adapter.getItemId(3))
+            val selected = RecoveryWait::class.java.getDeclaredField("backupDestination")
+                .apply { isAccessible = true }.get(wait) as BackupDestination
+            assertEquals(second.id, selected.record?.id)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun allCompletionScreensPutTheReconnectStatusOnASecondLine() {
+        val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
+        val activity = controller.get()
+        val milestone = Transfer::class.java.getDeclaredField("milestone").apply { isAccessible = true }
+        val previous = Transfer.milestone
+        val previousResult = Transfer.result
+        val poll = Jukebox::class.java.getDeclaredMethod("poll").apply { isAccessible = true }
+        val lastWaiting = Jukebox::class.java.getDeclaredField("lastWaiting").apply { isAccessible = true }
+        try {
+            val product = "FM-1_909"
+            for ((step, status) in listOf(
+                TransferMilestone.FlashVerified(product) to "flash verified.",
+                TransferMilestone.BackupOnlySaved(product) to "backup saved.",
+                TransferMilestone.BootloaderOnlyVerified(product) to "m-bootloader verified.",
+            )) {
+                milestone.set(Transfer, step)
+                Transfer.result = Transfer.action.completion
+                poll.invoke(activity)
+                assertEquals("$status\nwaiting for the FM-1 to reconnect…", lastWaiting.get(activity))
+            }
+        } finally {
+            controller.pause().stop().destroy()
+            milestone.set(Transfer, previous)
+            Transfer.result = previousResult
+        }
     }
 
     @Test

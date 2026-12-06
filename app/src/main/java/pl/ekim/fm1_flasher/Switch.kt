@@ -20,6 +20,8 @@ data class Target(
 class Instrument(private val ctx: Context) {
     fun recoveryDevice() = bootDevices().singleOrNull()?.takeIf { midi.devices().isEmpty() }
 
+    fun recoveryStillAttached(attachmentId: Int) = bootDevices().any { it.deviceId == attachmentId }
+
     companion object {
         @Volatile private var verifiedLoaderId: Int? = null
     }
@@ -76,41 +78,38 @@ class Instrument(private val ctx: Context) {
         var sent = false
         var requestedReboot = false
         var changed = false
-        var recovered: UsbDevice? = null
         try {
             if (single()?.endpoint == port.endpoint) midi.open(port).use { link ->
                 val current = identify(link)
                 if (current != identity) { changed = true; return@use }
                 report("reading firmware label")
                 label = backupLabel(link, identity, port.usb.vendorId, port.usb.productId)
-                report("Waiting for the FM-1 to enter download mode…")
+                report("waiting for the FM-1 to enter download mode…")
                 requestedReboot = true
                 link.send(Protocol.hex("F0 22 24 35 7D F7"))
                 sent = true
-                // Keep the MIDI handle open until the device leaves instrument mode.
-                recovered = prompt.awaitAutomatic(::recoveryDevice)
             }
         } catch (e: Exception) {
             prompt.checkCancelled()
             if (e is InterruptedException) throw e
-            // A reboot may close the MIDI endpoint during send. Give recovery its normal grace period.
-            if (requestedReboot && prompt.phase != RecoveryPhase.AUTOMATIC)
-                recovered = prompt.awaitAutomatic(::recoveryDevice)
         }
         check(!changed) { "Instrument changed. Reconnect and choose its profile." }
+        // Close MIDI before polling USB, even if the reboot interrupted the send.
+        var recovered = if (requestedReboot) prompt.awaitAutomatic(::recoveryDevice) else null
         var rejected: Int? = null
         var reason = ""
         val expected = shelf.boundUid(profile)
         while (true) {
             prompt.checkCancelled()
-            val device = recovered ?: prompt.awaitManual(
-                { recoveryDevice()?.takeUnless { it.deviceId == rejected } },
-            ) { missing ->
-                report(
-                    reason + (if (missing) "Still waiting for the selected FM-1 in download mode.\n\n" else "") +
-                        "The FM-1 hasn’t entered download mode. If m-bootloader is installed, " +
-                        "turn the FM-1 off, then turn it on while holding REC. Tap proceed when it’s ready.",
-                )
+            val device = recovered ?: run {
+                report("waiting for the FM-1 to enter download mode…")
+                prompt.awaitManual(
+                    { recoveryDevice()?.takeUnless { it.deviceId == rejected } },
+                ) { missing ->
+                    reason + (if (missing) "Still waiting for the FM-1 in download mode.\n\n" else "") +
+                        "The FM-1 didn’t enter download mode automatically. If m-bootloader is installed, " +
+                        "turn the FM-1 off, then turn it back on while holding REC. Tap proceed when it’s ready."
+                }
             }
             recovered = null
             prompt.phase = RecoveryPhase.CONNECTING
@@ -156,7 +155,7 @@ class Instrument(private val ctx: Context) {
         accept: (FirmwareIdentity) -> Boolean,
         report: (String) -> Unit,
     ): Pair<UsbMidi, FirmwareIdentity> {
-        report("Waiting for the FM-1 to reconnect over MIDI…")
+        report("waiting for the FM-1 to reconnect over MIDI…")
         wait.phase = RecoveryPhase.MIDI_RECONNECT
         try {
             return waitFor(PACKAGE_MIDI_RECONNECT_MS, "The FM-1 did not reconnect over USB MIDI within five minutes.") {
@@ -375,6 +374,8 @@ class RecoveryWait {
     @Volatile var phase = RecoveryPhase.NONE
         set(value) { if (value == RecoveryPhase.MANUAL) usedManual = true; field = value }
     @Volatile private var proceedRequested = false
+    @Volatile var manualMessage = ""
+        private set
     @Volatile var paired = false
     @Volatile var cancelled = false
     @Volatile private var bootloaderChoice: BootloaderChoice? = null
@@ -415,7 +416,7 @@ class RecoveryWait {
 
     internal fun awaitBootloaderChoice(attached: () -> Boolean, report: (String) -> Unit): BootloaderChoice {
         bootloaderChoice = null
-        report("Would you like to install m-bootloader? jukebox will save a verified backup first.")
+        report("waiting for an m-bootloader decision…")
         phase = RecoveryPhase.BOOTLOADER
         val deadline = SystemClock.elapsedRealtime() + 120_000
         try {
@@ -455,17 +456,17 @@ class RecoveryWait {
     fun <T : Any> awaitManual(
         find: () -> T?,
         pause: (Long) -> Unit = Thread::sleep,
-        prompt: (Boolean) -> Unit,
+        prompt: (Boolean) -> String,
     ): T {
         proceedRequested = false
-        prompt(false)
+        manualMessage = prompt(false)
         phase = RecoveryPhase.MANUAL
         while (true) {
             checkCancelled()
             if (proceedRequested) {
                 proceedRequested = false
                 find()?.let { return it }
-                prompt(true)
+                manualMessage = prompt(true)
             }
             pause(150)
         }
@@ -514,7 +515,7 @@ internal sealed interface TransferMilestone {
     data class BackupVerified(val backup: OutgoingBackup) : TransferMilestone
     data class FlashVerified(val product: String, val usedMidi: Boolean = false) : TransferMilestone
     data class BackupOnlySaved(val product: String?) : TransferMilestone
-    data class BootloaderOnlyVerified(val product: String?) : TransferMilestone
+    data class BootloaderOnlyVerified(val product: String?, val attachmentId: Int? = null) : TransferMilestone
 }
 
 internal enum class TransferAction(val title: String, val completion: String) {
@@ -965,7 +966,7 @@ internal fun installBootloaderOnly(
     connection.use {
         installBootloaderConnected(
             shelf, profile, identity.takeUnless { Transfer.recovery.usedManual }, it, label,
-            Transfer::advance,
+            milestone = { Transfer.advance(it.copy(attachmentId = connection.attachmentId)) },
             chooseBackup = { prompt -> Transfer.recovery.awaitBackup(prompt) {
                 instrument.recoveryDevice()?.deviceId == connection.attachmentId
             } },
@@ -980,7 +981,7 @@ internal fun installBootloaderConnected(
     identity: FirmwareIdentity?,
     flash: RecordFlash,
     liveLabel: String? = null,
-    milestone: (TransferMilestone) -> Unit = {},
+    milestone: (TransferMilestone.BootloaderOnlyVerified) -> Unit = {},
     chooseBackup: ((BackupPrompt) -> BackupDestination)? = null,
     report: (String) -> Unit,
 ) {

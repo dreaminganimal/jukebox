@@ -23,6 +23,28 @@ enum class FlashChip {
 
 data class Endpoint(val id: Int, val usbPath: String, val generation: Long)
 
+internal class BootloaderReconnect(val attachmentId: Int) {
+    private var candidate: Endpoint? = null
+    private var firstSeen = 0L
+
+    fun reset() {
+        candidate = null
+    }
+
+    fun ready(endpoint: Endpoint?, recoveryAttached: Boolean, now: Long): Boolean {
+        if (recoveryAttached || endpoint == null) {
+            reset()
+            return false
+        }
+        if (endpoint != candidate) {
+            candidate = endpoint
+            firstSeen = now
+            return false
+        }
+        return now - firstSeen >= 500L
+    }
+}
+
 interface MidiConnection : AutoCloseable {
     val endpoint: Endpoint
 

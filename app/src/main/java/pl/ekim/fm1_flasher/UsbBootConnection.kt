@@ -172,7 +172,7 @@ class UsbBootConnection internal constructor(private val transport: ScsiTranspor
     // M-Flasher restart routine. The watchdog resets the unit before the jump reply on some units.
     override fun restart() {
         val identity = protocol.response(0xFC40)
-        val at = java.nio.ByteBuffer.wrap(identity, 10, 4).int
+        val at = java.nio.ByteBuffer.wrap(identity, 8, 4).int
         val address = if (at == 0x01C28000) 0x01C20000 else 0x01C28000
         val program =
             ChipDetector.scramble(
