@@ -18,10 +18,11 @@ jukebox is an Android app for quickly and easily switching between firmware on t
 - **How do I back up or restore a record?** Tap the record marked "on device" to back it up without switching. To restore, tap another record for its latest backup or open its three-dot menu to choose an earlier one.
 - **Where are my files?** Navigate to your library folder (default `Downloads/jukebox`). `records/` holds your device profiles and backups. `firmware/` holds installers you’ve downloaded or added yourself. Copy the whole library folder to take it with you.
 
+<!-- An unmatched fragment keeps GitHub from opening these screenshots at full size. -->
 <p align="center">
-  <a href="docs/images/jukebox-records.png"><img src="docs/images/jukebox-records.png" width="220" alt="Records screen showing the active PERF-1 firmware and four saved records"></a>
-  <a href="docs/images/jukebox-firmware-library.png"><img src="docs/images/jukebox-firmware-library.png" width="220" alt="Firmware library with search, filters, offline installers, and a favorite"></a>
-  <a href="docs/images/jukebox-switching-records.png"><img src="docs/images/jukebox-switching-records.png" width="220" alt="Switching records checklist showing the saved backup and live flashing progress"></a>
+  <a href="#jukebox-screenshot-preview"><img src="docs/images/jukebox-records.png" width="220" alt="Records screen showing the active PERF-1 firmware and four saved records"></a>
+  <a href="#jukebox-screenshot-preview"><img src="docs/images/jukebox-firmware-library.png" width="220" alt="Firmware library with search, filters, offline installers, and a favorite"></a>
+  <a href="#jukebox-screenshot-preview"><img src="docs/images/jukebox-switching-records.png" width="220" alt="Switching records checklist showing the saved backup and live flashing progress"></a>
 </p>
 
 ## Get Started
