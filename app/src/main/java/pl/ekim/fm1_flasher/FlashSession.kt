@@ -50,7 +50,7 @@ internal class FlashSession(
                     "The updater reopened as $loader instead of ota-FM-1_$expectedLoaderVersion."
                 }
             }
-            report("installing components over USB MIDI · 0%")
+            report("installing components over MIDI · 0%")
             serve(link, image, Protocol.FINISHED, 180_000, started)
             pause(1500)
             val previous = link.endpoint
@@ -112,7 +112,7 @@ internal class FlashSession(
                     report("finishing MIDI install…")
                 } else if (percent != lastPercent) {
                     lastPercent = percent
-                    report("installing components over USB MIDI · $percent%")
+                    report("installing components over MIDI · $percent%")
                 }
             }
             lastRequest = now()

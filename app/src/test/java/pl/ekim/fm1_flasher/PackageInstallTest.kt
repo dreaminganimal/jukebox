@@ -117,7 +117,7 @@ class PackageInstallTest {
         assertEquals(packageImage.identity,
             session.flash(packageImage, link(1, "FM-1_909", Protocol.VERIFIED), packageImage.identity))
         assertEquals(2, switches)
-        assertTrue(updates.contains("installing components over USB MIDI · 97%"))
+        assertTrue(updates.contains("installing components over MIDI · 97%"))
         assertFalse(updates.any { it.endsWith("98%") || it.endsWith("99%") })
         assertEquals(1, updates.count { it == finishing })
         assertEquals(finishing, updates.last())

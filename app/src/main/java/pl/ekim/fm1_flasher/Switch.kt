@@ -187,6 +187,7 @@ class Instrument(private val ctx: Context) {
         soundPack: SoundPack?,
         loomBank: LoomBank?,
         loomResource: FlashResource?,
+        vnlBank: VnlBank?,
         report: (String) -> Unit,
     ): ByteArray {
         val wait = Transfer.recovery
@@ -194,6 +195,7 @@ class Instrument(private val ctx: Context) {
         val expected = firmware.identity.toString()
         val productMatches: (FirmwareIdentity) -> Boolean = { it.matchesProduct(expected) }
         check(usb.deviceList.values.size == 1) { "Connect only the FM-1 while installing this package." }
+        Transfer.stage(if (plan.needsMidi) TransferStep.MIDI else TransferStep.BANK)
         report("restarting the FM-1 to finish installing")
         first.restart()
         (first as? AutoCloseable)?.close()
@@ -230,6 +232,7 @@ class Instrument(private val ctx: Context) {
                 }
             }
         }
+        if (soundPack != null || loomBank != null || vnlBank != null) Transfer.stage(TransferStep.BANK)
         if (soundPack != null) {
             report("checking the sound pack slots")
             midi.open(port).use { soundPack.install(EditorMidi(it), before, report) }
@@ -238,6 +241,18 @@ class Instrument(private val ctx: Context) {
             report("checking the LOOM-8 sample bank")
             midi.open(port).use { loomBank.install(EditorMidi(it), before, report) }
         }
+        if (vnlBank != null) {
+            if (plan.needsMidi || !vnlBank.matches(before)) {
+                midi.open(port).use { link ->
+                    check(identify(link).matchesProduct(expected)) { "The connected firmware changed before the sample bank install." }
+                    vnlBank.install(link, report)
+                }
+                Transfer.completedLabel(TransferStep.BANK, "sample bank uploaded")
+            } else {
+                Transfer.completedLabel(TransferStep.BANK, "sample bank already installed")
+            }
+        }
+        Transfer.stage(TransferStep.VERIFY)
         // Re-enter download mode so the saved record contains the actual installed flash.
         val confirmed = midi.open(port).use(::identify)
         check(confirmed.sameAs(identity) || confirmed.matchesProduct(expected)) { "The FM-1 changed after the updater." }
@@ -263,6 +278,7 @@ class Instrument(private val ctx: Context) {
                 }) { "The full flash readback did not match the installed firmware resources." }
                 soundPack?.verifyFlash(after)
                 loomBank?.verifyFlash(after)
+                check(vnlBank == null || vnlBank.matches(after)) { "The VNL-1 sample bank did not verify on the FM-1." }
                 verifiedFlash.restart()
                 return after
             } catch (e: Exception) {
@@ -538,12 +554,20 @@ object Transfer {
         private set
     @Volatile internal var milestone: TransferMilestone? = null
         private set
+    @Volatile internal var progress = TransferProgress.forAction(TransferAction.SWITCH)
+        private set
+
+    internal fun stage(step: TransferStep) { progress = progress.at(step) }
+    internal fun addStep(before: TransferStep, step: TransferStep) { progress = progress.add(before, step) }
+    internal fun completedLabel(step: TransferStep, label: String) {
+        progress = progress.copy(completedLabels = progress.completedLabels + (step to label))
+    }
 
     internal fun advance(next: TransferMilestone) {
         when (next) {
             is TransferMilestone.BackupVerified -> CabinetSession.backupVerified(next.backup)
             is TransferMilestone.FlashVerified -> CabinetSession.flashVerified()
-            is TransferMilestone.BackupOnlySaved, is TransferMilestone.BootloaderOnlyVerified -> Unit
+            is TransferMilestone.BackupOnlySaved, is TransferMilestone.BootloaderOnlyVerified -> stage(TransferStep.RECONNECT)
         }
         milestone = next
     }
@@ -556,6 +580,7 @@ object Transfer {
         check(!running)
         this.action = action
         recovery = RecoveryWait()
+        progress = TransferProgress.forAction(action)
         running = true
         milestone = null
         result = null
@@ -644,8 +669,14 @@ fun switchRecord(
         if (LoomRelease.parse(it.firmware.identity) != null) report("checking the LOOM-8 factory sample bank")
         Catalog(shelf).prepareLoomBank(it.firmware)
     }
+    val vnlBank = packageInstall?.let {
+        Catalog(shelf).prepareVnlBank(it.firmware, requireNotNull(target.release).repo)
+    }
     var loomUpload = loomBank
     val loomResource = packageInstall?.let { Catalog(shelf).prepareLoomResource(it) }
+    if (packageInstall?.needsMidi == true) Transfer.addStep(TransferStep.VERIFY, TransferStep.MIDI)
+    if (soundPack != null || loomBank != null || vnlBank != null)
+        Transfer.addStep(TransferStep.VERIFY, TransferStep.BANK)
     val saved = target.save?.let(shelf::readSave)
     val input = pkg ?: target.imported?.bytes ?: requireNotNull(saved)
     if (target.record == null)
@@ -687,9 +718,15 @@ fun switchRecord(
                     loomUpload = loomBank?.withUserSamples(image)
                 }
             },
-            finishPackage = packageInstall?.takeIf { it.needsMidi || soundPack != null || loomBank != null }?.let { install ->
+            stage = Transfer::stage,
+            planBootloader = { Transfer.addStep(TransferStep.WRITE, TransferStep.BOOTLOADER) },
+            finishPackage = packageInstall?.takeIf {
+                it.needsMidi || soundPack != null || loomBank != null || vnlBank != null
+            }?.let { install ->
                 { first, intended, info ->
-                    instrument.completePackage(shelf, profile, install, intended, info, first, soundPack, loomUpload, loomResource, report)
+                    instrument.completePackage(
+                        shelf, profile, install, intended, info, first, soundPack, loomUpload, loomResource, vnlBank, report,
+                    )
                 }
             },
             report = report,
@@ -708,6 +745,7 @@ private fun connectForTransfer(
     recoveryUnit: RecoveryUnit?,
     report: (String) -> Unit,
 ): Pair<UsbBootConnection, String?> {
+    Transfer.stage(TransferStep.CONNECT)
     report("connecting to flash memory")
     return if (recoveryUnit == null) {
         instrument.enter(shelf, profile, requireNotNull(port), requireNotNull(identity), report)
@@ -729,6 +767,7 @@ internal fun backupRecord(
 ) {
     val (connection, label) = connectForTransfer(shelf, profile, instrument, port, identity, recoveryUnit, report)
     connection.use {
+        Transfer.stage(TransferStep.BACKUP)
         backupConnected(
             shelf, profile, identity.takeUnless { Transfer.recovery.usedManual }, record, it, label,
             Transfer::advance,
@@ -943,13 +982,17 @@ private fun writeBootloader(
     before: ByteArray,
     plan: FlashWritePlan,
     report: (String) -> Unit,
+    beforeVerify: () -> Unit = {},
 ) {
     report("installing m-bootloader 2.4")
     flash.authorize(plan)
     DeviceToolsWriter.apply(
         flash, info, before, plan,
         { report("installing m-bootloader 2.4 · $it%") },
-        beforeFinalRead = { report("verifying m-bootloader and the full flash") },
+        beforeFinalRead = {
+            beforeVerify()
+            report("verifying m-bootloader and the full flash")
+        },
     )
 }
 
@@ -964,9 +1007,11 @@ internal fun installBootloaderOnly(
 ) {
     val (connection, label) = connectForTransfer(shelf, profile, instrument, port, identity, recoveryUnit, report)
     connection.use {
+        Transfer.stage(TransferStep.BACKUP)
         installBootloaderConnected(
             shelf, profile, identity.takeUnless { Transfer.recovery.usedManual }, it, label,
             milestone = { Transfer.advance(it.copy(attachmentId = connection.attachmentId)) },
+            stage = Transfer::stage,
             chooseBackup = { prompt -> Transfer.recovery.awaitBackup(prompt) {
                 instrument.recoveryDevice()?.deviceId == connection.attachmentId
             } },
@@ -982,6 +1027,7 @@ internal fun installBootloaderConnected(
     flash: RecordFlash,
     liveLabel: String? = null,
     milestone: (TransferMilestone.BootloaderOnlyVerified) -> Unit = {},
+    stage: (TransferStep) -> Unit = {},
     chooseBackup: ((BackupPrompt) -> BackupDestination)? = null,
     report: (String) -> Unit,
 ) {
@@ -1002,7 +1048,8 @@ internal fun installBootloaderConnected(
         val record = saveCurrentRecord(shelf, profile, current, before, info, liveLabel, destination)
         rememberActive(shelf, profile, info, record, current.fingerprint, current.product, current.title, current.family, pending = true)
         writing = true
-        writeBootloader(flash, info, before, plan, report)
+        stage(TransferStep.BOOTLOADER)
+        writeBootloader(flash, info, before, plan, report) { stage(TransferStep.VERIFY) }
         verified = true
         rememberActive(shelf, profile, info, record, current.fingerprint, current.product, current.title, current.family)
         val product = current.product.takeIf { it.matches(Regex("FM-1_[0-9]+")) }
@@ -1047,6 +1094,8 @@ internal fun switchConnected(
     externalResource: FlashResource? = null,
     checkPackage: ((ByteArray) -> Unit)? = null,
     finishPackage: ((RecordFlash, ByteArray, DeviceDiagnostics) -> ByteArray)? = null,
+    stage: (TransferStep) -> Unit = {},
+    planBootloader: () -> Unit = {},
     report: (String) -> Unit,
 ): String {
     val prefs = shelf.ctx.getSharedPreferences("sessions", 0)
@@ -1058,6 +1107,7 @@ internal fun switchConnected(
         if (target.imported != null) require(
             target.record == null && target.save == null && !isPackage && !target.update && target.newName.isNotBlank()
         )
+        stage(TransferStep.BACKUP)
         val (info, before) = readVerifiedFlash(shelf, profile, identity, flash, report)
         val uid = requireNotNull(info.uid)
         report("preparing the record switch")
@@ -1096,7 +1146,10 @@ internal fun switchConnected(
                     check(bootPrefs.edit().putBoolean(uid, true).commit()) { "Could not save the bootloader preference." }
                     null
                 }
-                BootloaderChoice.INSTALL -> bootloaderPlan(shelf, before, info)
+                BootloaderChoice.INSTALL -> {
+                    planBootloader()
+                    bootloaderPlan(shelf, before, info)
+                }
             }
         } else null
         val firmwareBefore = bootPlan?.targetImage() ?: before
@@ -1135,6 +1188,7 @@ internal fun switchConnected(
             installingBootloader = true
             writing = true
             milestone(TransferMilestone.BackupVerified(backup))
+            stage(TransferStep.BOOTLOADER)
             writeBootloader(flash, info, before, bootPlan, report)
             checkNotNull(restartAfterBootloader).invoke().also {
                 check(it.diagnostics == info) { "The FM-1 hardware identity changed after restart." }
@@ -1148,6 +1202,7 @@ internal fun switchConnected(
         check(prefs.edit().putString("$uid.pending", target.record?.id.orEmpty()).commit())
         if (bootPlan == null) milestone(TransferMilestone.BackupVerified(backup))
         installingBootloader = false
+        stage(TransferStep.WRITE)
         report(STARTING_WRITE)
         writing = true
         firmwareFlash.authorize(plan)
@@ -1157,7 +1212,10 @@ internal fun switchConnected(
             firmwareBefore,
             plan,
             { report("loading and verifying · $it%") },
-            beforeFinalRead = { report("verifying the full flash") },
+            beforeFinalRead = {
+                if (finishPackage == null) stage(TransferStep.VERIFY)
+                report("verifying the full flash")
+            },
         )
         val readback = if (finishPackage == null) plan.targetImage()
             else finishPackage(firmwareFlash, plan.targetImage(), info)
@@ -1181,6 +1239,7 @@ internal fun switchConnected(
         rememberActive(shelf, profile, info, dest, appFingerprint(readback, info.chipKey),
             product, title, newFamily)
         report("restarting instrument")
+        stage(TransferStep.RECONNECT)
         if (finishPackage == null) firmwareFlash.restart()
         return product
     } catch (e: Exception) {

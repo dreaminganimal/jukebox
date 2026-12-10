@@ -207,6 +207,22 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
     private fun recordMetadata(dir: DocumentFile) =
         recoverMetadata(dir, "record.json", ".jukebox-record-before.json")
 
+    internal fun requireRecord(record: Record) {
+        check(recordMetadata(record.dir)?.let { json(it).optString("id") } == record.id) {
+            "The selected record no longer exists."
+        }
+    }
+
+    internal fun findCachedRecord(profile: Profile, id: String, name: String): Record? {
+        val dir = profile.dir.findFile(name)?.takeIf { it.isDirectory } ?: return null
+        val metadata = dir.findFile("record.json") ?: return null
+        return Record(dir, id).takeIf { json(metadata).optString("id") == id }
+    }
+
+    internal fun latestSave(record: Record): Save =
+        history(record).firstOrNull()?.let(PackageLabels()::recognize)
+            ?: error("No complete backup in this record.")
+
     fun deviceArt(p: Profile) = profileMetadata(p.dir)?.let { json(it).optString("device icon") }
 
     fun saveDeviceArt(p: Profile, id: String) {
@@ -327,17 +343,25 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
             }
             .sortedBy { it.dir.name?.lowercase() }
 
-    fun recordListing(p: Profile, connected: FirmwareIdentity?, recoveryHash: String? = null): Pair<String?, List<Pair<Record, Save?>>> {
-        val uid = p.dir.findFile("unit.json")?.let { json(it).getString("unit id") }
+    internal fun activeMidiRecord(p: Profile, connected: FirmwareIdentity?): String? =
+        activeMidiRecord(p, connected, boundUid(p))
+
+    private fun activeMidiRecord(p: Profile, connected: FirmwareIdentity?, uid: String?): String? {
+        if (connected == null) return null
         val sessions = ctx.getSharedPreferences("sessions", 0)
         val link = activeLink(p)?.takeIf { it.optString("unit id") == uid }
-        val current = (link?.optString("id") ?: sessions.getString("$uid.active", null))?.takeIf {
-            connected != null && link?.optBoolean("pending") != true && !sessions.contains("$uid.pending") &&
+        return (link?.optString("id") ?: sessions.getString("$uid.active", null))?.takeIf {
+            link?.optBoolean("pending") != true && !sessions.contains("$uid.pending") &&
                 connected.matchesProduct(link?.optString("product") ?: sessions.getString("$uid.product", null))
         }
+    }
+
+    fun recordListing(p: Profile, connected: FirmwareIdentity?, recoveryHash: String? = null): Pair<String?, List<Pair<Record, Save?>>> {
+        val uid = boundUid(p)
+        val sessions = ctx.getSharedPreferences("sessions", 0)
         val labels = PackageLabels()
         val entries = records(p).map { it to history(it).firstOrNull()?.let(labels::recognize) }
-        val active = if (recoveryHash == null) current else
+        val active = if (recoveryHash == null) activeMidiRecord(p, connected, uid) else
             recoveryMatch(entries, recoveryHash, uid, sessions.getString("$uid.active", null))?.first?.id
         return active to entries.sortedWith(compareByDescending<Pair<Record, Save?>> { it.first.id == active }
             .thenByDescending { sessions.getLong("$uid.used.${it.first.id}", it.second?.time ?: 0L) })

@@ -21,6 +21,201 @@ class LibraryTest {
     }
 
     @Test
+    fun recordScreenShowsTheCachedRowsBeforeItCanReadTheLibrary() {
+        val store = library()
+        val profile = store.profile("white", "new")
+        val record = store.create(profile, "Renamed record")
+        val info = DeviceDiagnostics(0xB36014L, 0x980f, FlashLayout.SIZE, "0011223344556677")
+        store.bind(profile, info)
+        store.ctx.getSharedPreferences("sessions", 0).edit()
+            .putString("${info.uid}.active", record.id).putString("${info.uid}.product", "FM-1_911")
+            .commit()
+        val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
+        val activity = controller.get()
+        fun field(name: String) = Jukebox::class.java.getDeclaredField(name).apply { isAccessible = true }
+        field("shelf").set(activity, store)
+        field("profile").set(activity, profile)
+        field("identity").set(activity, FirmwareIdentity("FM-1", "911"))
+        val key = Jukebox::class.java.getDeclaredMethod("recordListKey", Shelf::class.java, Profile::class.java)
+            .apply { isAccessible = true }.invoke(activity, store, profile) as String
+        RecordListCache(activity).save(key, listOf(RecordListRow(record.id, "Cached record", "echo", onDevice = true)))
+        val reader = field("reader").get(activity) as java.util.concurrent.ExecutorService
+        val release = java.util.concurrent.CountDownLatch(1)
+        reader.submit { release.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+        fun visibleText(text: String): android.widget.TextView? {
+            val views = arrayListOf<android.view.View>()
+            activity.window.decorView.findViewsWithText(views, text, android.view.View.FIND_VIEWS_WITH_TEXT)
+            return views.filterIsInstance<android.widget.TextView>().firstOrNull { it.text.toString() == text }
+        }
+        try {
+            val records = Jukebox::class.java.getDeclaredMethod("records", String::class.java, Boolean::class.javaPrimitiveType)
+                .apply { isAccessible = true }
+            records.invoke(activity, null, false)
+            assertNotNull(visibleText("Cached record"))
+            assertNull(visibleText("Cached record  ·  on device"))
+            assertNull(visibleText("Reading library…"))
+            release.countDown()
+            reader.submit {}.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertNotNull(visibleText("Renamed record  ·  on device"))
+            assertNull(visibleText("Cached record"))
+            assertEquals("Renamed record", RecordListCache(activity).read(key)?.single()?.name)
+
+            val refresh = java.util.concurrent.CountDownLatch(1)
+            try {
+                reader.submit { refresh.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+                field("refreshRecordSessionOnEntry").set(activity, true)
+                records.invoke(activity, null, false)
+                requireNotNull(visibleText("Renamed record  ·  on device")).performClick()
+                val dialog = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+                assertEquals("Backup Renamed record?", org.robolectric.Shadows.shadowOf(dialog).title)
+                dialog.dismiss()
+
+                field("recordSession").set(activity, null)
+                records.invoke(activity, null, false)
+                requireNotNull(visibleText("Renamed record")).performClick()
+                val lookup = field("recordSelectionReader").get(activity) as java.util.concurrent.ExecutorService
+                lookup.submit {}.get(5, java.util.concurrent.TimeUnit.SECONDS)
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                val coldDialog = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+                assertNotSame(dialog, coldDialog)
+                assertEquals("Backup Renamed record?", org.robolectric.Shadows.shadowOf(coldDialog).title)
+            } finally {
+                refresh.countDown()
+            }
+        } finally {
+            release.countDown()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun firmwareCatalogSnapshotKeepsFiltersAvailableWithoutRefreshingTheHub() {
+        val store = library()
+        val snapshot = CatalogSnapshot(store)
+        assertNull(snapshot.read())
+        val release = Release("VNL-1", "0.9.2", "example", "FM-1_22000902", "new",
+            "pianomansam/fm1-vnl", categories = setOf("groove", "synth"), offlineReady = true)
+        snapshot.save(listOf(release))
+        assertEquals(listOf(release), CatalogSnapshot(store).read())
+        assertNull(CatalogSnapshot(library()).read())
+    }
+
+    @Test
+    fun hubTagsAcceptSingleAndMultipleCategoriesAndKeepThemWhenCached() {
+        val store = library()
+        val rows = org.json.JSONArray()
+        fun firmware(name: String, hashDigit: String, kind: Any?, kinds: Any? = null) =
+            org.json.JSONObject().put("name", name).put("version", "2.4")
+                .put("sha256", hashDigit.repeat(64)).put("product", "FM-1_710020400")
+                .put("kind", kind).put("kinds", kinds)
+        val description = "A generative instrument with six assignable tracks."
+        rows.put(firmware("Mutable Dreams", "0", org.json.JSONArray(listOf("groove", "synth")))
+            .put("what", description).put("author", "Kid Bunka"))
+        rows.put(firmware("Single category", "1", "synth"))
+        rows.put(firmware("Alternate field", "2", "", org.json.JSONArray(listOf("groove", "drums"))))
+        val catalog = Catalog(store) { org.json.JSONObject().put("firmwares", rows).toString().encodeToByteArray() }
+        val fresh = catalog.list(null, refresh = true).associateBy { it.name }
+        assertEquals(setOf("groove", "synth"), fresh.getValue("Mutable Dreams").categories)
+        assertEquals(setOf("synth"), fresh.getValue("Single category").categories)
+        assertEquals(setOf("groove", "drums"), fresh.getValue("Alternate field").categories)
+        val cache = CatalogSnapshot(store)
+        cache.save(fresh.values.toList())
+        val offline = requireNotNull(cache.read()).single { it.name == "Mutable Dreams" }
+        assertEquals(description, offline.description)
+        assertEquals("Kid Bunka", offline.author)
+        assertTrue(FirmwareFilters(category = "synth").accepts(listOf(offline), false))
+        assertTrue(FirmwareFilters(category = "groove").accepts(listOf(offline), false))
+        assertFalse(FirmwareFilters(category = "drums").accepts(listOf(offline), false))
+        val oldCache = org.json.JSONObject().put("category", """["groove","synth"]""")
+        assertEquals(offline.categories, readFirmwareTags(oldCache))
+    }
+
+    @Test
+    fun libraryJoinsOlderOfflinePackagesByFilenameAndRemembersExactHistoricalLabels() {
+        val fixtures = System.getenv("JUKEBOX_LIBRARY_FIXTURES")
+        org.junit.Assume.assumeNotNull(fixtures)
+        val store = library()
+        val abyss = File(fixtures, "ABYSS 1.2.fwsc").readBytes()
+        val older = File(fixtures, "ABYSS 1.1.1.fwsc").readBytes()
+        val jiant = File(fixtures, "JIANT FM V10.8.79.fwsc").readBytes()
+        val current = listOf(
+            Release("ABYSS", "1.2", FirmwarePackage.sha256(abyss), "FM-1_1300", "any", "audio/abyss",
+                url = "https://api.github.com/repos/audio/abyss/releases/assets/4"),
+            Release("JIANT FM", "V10.8.82", "new-jiant", "FM-1_909", "any", "juanjiant-bit/JIANT"),
+        )
+        store.put(store.firmware, "ABYSS 1.1.1.fwsc", older)
+        val loose = store.put(store.firmware, "abyss-duplicate 1.1.1.fwsc", older)
+        store.put(store.firmware, "JIANT FM V10.8.79.fwsc", jiant)
+        val cat = Catalog(store)
+        val list = cat.withLocalInstallers(current)
+        val abyssVersions = list.filter { it.groupKey == current[0].groupKey }.displayVersions()
+        assertEquals(listOf("1.2", "1.1.1 · offline"), abyssVersions.map(Release::offlineVersionLabel))
+        assertEquals(listOf("V10.8.82", "V10.8.79 · offline"), list.filter {
+            it.groupKey == current[1].groupKey
+        }.displayVersions().map(Release::offlineVersionLabel))
+        assertEquals(4, list.size)
+        val previous = abyssVersions.last().copy(version = "v1.1.1", local = null, offlineReady = false)
+        val associated = cat.associateHistorical(listOf(previous), list).single()
+        assertTrue(associated.offlineReady)
+        assertEquals("v1.1.1", Catalog(store).withLocalInstallers(current).single { it.hash == previous.hash }.version)
+        cat.deleteOffline(listOf(associated))
+        assertFalse(loose.exists())
+        assertEquals(listOf("1.2"), cat.withLocalInstallers(current).filter {
+            it.groupKey == current[0].groupKey
+        }.map { it.version })
+    }
+
+    @Test
+    fun vnlReleaseDownloadsMatchingBankOnceAndArchivesItBesideTheFirmware() {
+        val dir = System.getenv("JUKEBOX_VNL_FIXTURES")
+        org.junit.Assume.assumeNotNull(dir)
+        val bytes = File(dir, "vnl-1-0.9.2.fwsc").readBytes()
+        val bank = File(dir, "vnl-1-0.9.2-bank.bin").readBytes()
+        val pkg = FirmwarePackage.inspect(bytes)
+        val store = library()
+        val catalog = Catalog(store)
+        val source = "https://example.test/vnl-1-0.9.2.fwsc"
+        val release = Release("VNL-1", "0.9.2", pkg.sha256, pkg.identity.toString(), "new",
+            repo = VnlReleases.REPO, url = source)
+        catalog.prepare(release) { assertEquals(source, it); bytes }
+        var fetches = 0
+        repeat(2) {
+            assertNotNull(catalog.prepareVnlBank(pkg, "") { url, limit, binary ->
+                assertEquals("https://github.com/pianomansam/fm1-vnl/releases/download/v0.9.2/vnl-1-0.9.2-bank.bin", url)
+                assertEquals(bank.size, limit)
+                assertTrue(binary)
+                fetches++
+                bank
+            })
+        }
+        assertEquals(1, fetches)
+        val folder = requireNotNull(store.firmware.findFile("VNL-1-0.9.2"))
+        assertNotNull(folder.findFile("VNL-1 0.9.2.fwsc"))
+        val savedBank = requireNotNull(folder.findFile("vnl-1-0.9.2-bank.bin"))
+        assertArrayEquals(bank, store.bytes(savedBank))
+        val offlineCatalog = Catalog(store) { error("No internet") }
+        assertTrue(offlineCatalog.list(null).single().offlineReady)
+        val loose = store.put(store.firmware, "VNL-1 0.9.2.fwsc", bytes)
+        val differentVersion = store.put(store.firmware, "Stock test.fwsc",
+            File(requireNotNull(System.getenv("JUKEBOX_FIXTURES")), "stock.fwsc").readBytes())
+        val profile = store.profile("pink", "new")
+        val record = store.create(profile, "Live")
+        val save = store.save(record, ByteArray(FlashLayout.SIZE),
+            DeviceDiagnostics(0xB36014L, 0x980f, FlashLayout.SIZE, "0011223344556677"),
+            "VNL-1 0.9.2", release.product, "VNL-1")
+        assertTrue(savedBank.delete())
+        assertFalse(offlineCatalog.list(null).single { it.hash == pkg.sha256 }.offlineReady)
+        store.put(folder, "vnl-1-0.9.2-bank.bin", bank)
+        offlineCatalog.deleteOffline(offlineCatalog.list(null).filter { it.hash == pkg.sha256 })
+        assertFalse(loose.exists())
+        assertFalse(folder.exists())
+        assertTrue(differentVersion.exists())
+        assertTrue(save.file.exists())
+        PackageInstall(pkg)
+    }
+
+    @Test
     fun duplicateCopiesSavedHistoryAndArtworkWithoutChangingTheActiveRecord() {
         val shelf = library()
         val profile = shelf.profile("device", "old")
@@ -83,8 +278,8 @@ class LibraryTest {
             assertEquals("duplicate record", org.robolectric.Shadows.shadowOf(latestDialog()).title)
         }
         try {
-            Jukebox::class.java.getDeclaredMethod("records", String::class.java)
-                .apply { isAccessible = true }.invoke(activity, null)
+            Jukebox::class.java.getDeclaredMethod("records", String::class.java, Boolean::class.javaPrimitiveType)
+                .apply { isAccessible = true }.invoke(activity, null, false)
             drainLibraryRead()
             Jukebox::class.java.getDeclaredMethod("menu", Record::class.java, Boolean::class.javaPrimitiveType)
                 .apply { isAccessible = true }.invoke(activity, original, false)
@@ -274,30 +469,60 @@ class LibraryTest {
     }
 
     @Test
-    fun allCompletionScreensPutTheReconnectStatusOnASecondLine() {
+    fun allCompletionScreensKeepTheirChecklistUntilReconnectTimesOut() {
         val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
         val activity = controller.get()
         val milestone = Transfer::class.java.getDeclaredField("milestone").apply { isAccessible = true }
         val previous = Transfer.milestone
         val previousResult = Transfer.result
+        val progress = Transfer::class.java.getDeclaredField("progress").apply { isAccessible = true }
+        val action = Transfer::class.java.getDeclaredField("action").apply { isAccessible = true }
+        val previousProgress = Transfer.progress
+        val previousAction = Transfer.action
         val poll = Jukebox::class.java.getDeclaredMethod("poll").apply { isAccessible = true }
-        val lastWaiting = Jukebox::class.java.getDeclaredField("lastWaiting").apply { isAccessible = true }
+        val deadline = Jukebox::class.java.getDeclaredField("reconnectUntil").apply { isAccessible = true }
+        val checklist = Jukebox::class.java.getDeclaredField("progressChecklist").apply { isAccessible = true }
+        activity.getSharedPreferences("jukebox", 0).edit().putString("root", "content://example/jukebox").commit()
         try {
             val product = "FM-1_909"
-            for ((step, status) in listOf(
-                TransferMilestone.FlashVerified(product) to "flash verified.",
-                TransferMilestone.BackupOnlySaved(product) to "backup saved.",
-                TransferMilestone.BootloaderOnlyVerified(product) to "m-bootloader verified.",
+            for ((kind, step) in listOf(
+                TransferAction.SWITCH to TransferMilestone.FlashVerified(product),
+                TransferAction.BACKUP to TransferMilestone.BackupOnlySaved(product),
+                TransferAction.BOOTLOADER to TransferMilestone.BootloaderOnlyVerified(product),
             )) {
+                val expected = TransferProgress.forAction(kind)
+                action.set(Transfer, kind)
+                progress.set(Transfer, expected.at(TransferStep.RECONNECT))
                 milestone.set(Transfer, step)
-                Transfer.result = Transfer.action.completion
+                Transfer.result = kind.completion
                 poll.invoke(activity)
-                assertEquals("$status\nwaiting for the FM-1 to reconnect…", lastWaiting.get(activity))
+                val panel = checklist.get(activity) as android.widget.LinearLayout
+                assertEquals(expected.steps.size, panel.childCount)
+                for ((index, row) in expected.steps.withIndex()) {
+                    val entry = panel.getChildAt(index) as android.widget.LinearLayout
+                    val marker = (entry.getChildAt(0) as android.widget.TextView).text
+                    val label = entry.getChildAt(1) as android.widget.TextView
+                    if (row == TransferStep.RECONNECT) {
+                        assertEquals("→", marker)
+                        assertEquals("waiting for the FM-1 to reconnect…", label.text)
+                        assertEquals(0xffffefd1.toInt(), label.currentTextColor)
+                    } else {
+                        assertEquals("✓", marker)
+                        assertEquals(row.complete, label.text)
+                    }
+                }
+                poll.invoke(activity)
+                assertSame(panel, checklist.get(activity))
+                deadline.setLong(activity, -1)
+                poll.invoke(activity)
+                assertNull(checklist.get(activity))
             }
         } finally {
             controller.pause().stop().destroy()
             milestone.set(Transfer, previous)
             Transfer.result = previousResult
+            progress.set(Transfer, previousProgress)
+            action.set(Transfer, previousAction)
         }
     }
 
@@ -797,26 +1022,100 @@ class LibraryTest {
     fun productOffersOneWebsiteBetweenCreateAndPreviousVersions() {
         val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
         val activity = controller.get()
-        val latest = Release("After Images", "3.10", "current", "FM-1_123", "new", website = "https://example.com/after-images")
+        val latest = Release("After Images", "3.10", "current", "FM-1_123", "new",
+            repo = "example/after-images", author = "Example Maker", website = "https://example.com/after-images",
+            categories = setOf("groove", "synth"), description = "A description from the saved catalog.")
         val old = latest.copy(version = "3.9", hash = "older")
-        Jukebox::class.java.getDeclaredMethod("versions", String::class.java, List::class.java, Record::class.java)
-            .apply { isAccessible = true }.invoke(activity, latest.name, listOf(latest, old), null)
+        val state = Jukebox::class.java.declaredClasses.single { it.simpleName == "CatalogViewState" }
+        val view = state.getDeclaredConstructor(Boolean::class.javaPrimitiveType).apply { isAccessible = true }
+        val versions = Jukebox::class.java.getDeclaredMethod("versions", String::class.java,
+            List::class.java, Record::class.java, state).apply { isAccessible = true }
+        versions.invoke(activity, latest.name, listOf(latest, old), null, view.newInstance(false))
         fun buttons(view: android.view.View): List<android.widget.Button> = when (view) {
             is android.widget.Button -> listOf(view)
             is android.view.ViewGroup -> (0 until view.childCount).flatMap { buttons(view.getChildAt(it)) }
             else -> emptyList()
         }
         fun actions() = buttons(activity.window.decorView).filter { it.text !in listOf("back", "settings") }
+        fun star(description: String): android.widget.ImageButton {
+            val views = arrayListOf<android.view.View>()
+            activity.window.decorView.findViewsWithText(views, description, android.view.View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
+            return views.filterIsInstance<android.widget.ImageButton>().single()
+        }
         assertEquals(listOf("create record", "visit website", "previous versions"), actions().map { it.text.toString() })
+        val body = Jukebox::class.java.getDeclaredField("body").apply { isAccessible = true }
+            .get(activity) as android.widget.LinearLayout
+        assertEquals(listOf("3.10", "grooveboxes · synths", latest.description, "by Example Maker", "create record"),
+            (1..5).map { (body.getChildAt(it) as android.widget.TextView).text.toString() })
+        body.getChildAt(4).performClick()
+        assertEquals("https://github.com/example/after-images",
+            org.robolectric.Shadows.shadowOf(activity).nextStartedActivity.data.toString())
         actions()[1].performClick()
         val website = org.robolectric.Shadows.shadowOf(activity).nextStartedActivity
         assertEquals(android.content.Intent.ACTION_VIEW, website.action)
         assertEquals(latest.website, website.data.toString())
         actions().last().performClick()
-        assertEquals(listOf("3.9  ·  online"), actions().map { it.text.toString() })
+        assertEquals(listOf("3.9"), actions().map { it.text.toString() })
         activity.onBackPressed()
         assertEquals(listOf("create record", "visit website", "previous versions"), actions().map { it.text.toString() })
+        val star = star("Add After Images to favorites")
+        star.performClick()
+        assertEquals("Remove After Images from favorites", star.contentDescription)
+        versions.invoke(activity, latest.name, listOf(latest, old), null, view.newInstance(true))
+        assertEquals(listOf("visit website", "previous versions"), actions().map { it.text.toString() })
+        star("Remove After Images from favorites").performClick()
+        assertNotNull(star("Add After Images to favorites"))
+        actions().last().performClick()
+        assertTrue(actions().isEmpty())
         controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun projectShowsOlderOfflineVersionsAndDeletingRequiresTwoChoices() {
+        val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
+        val activity = controller.get()
+        val store = library()
+        val latest = Release("Abyss", "1.10", "latest", "FM-1_1300", "any", website = "https://example.com")
+        val selected = latest.copy(version = "1.2", hash = "local-12",
+            local = store.put(store.firmware, "Abyss 1.2.fwsc", byteArrayOf(1)), offlineReady = true)
+        val older = selected.copy(version = "1.1.1", hash = "local-111")
+        val state = Jukebox::class.java.declaredClasses.single { it.simpleName == "CatalogViewState" }
+        val browse = state.getDeclaredConstructor(Boolean::class.javaPrimitiveType).apply { isAccessible = true }
+        val versions = Jukebox::class.java.getDeclaredMethod("versions", String::class.java,
+            List::class.java, Record::class.java, state).apply { isAccessible = true }
+        fun descendants(view: android.view.View): Sequence<android.view.View> = sequence {
+            yield(view)
+            if (view is android.view.ViewGroup) {
+                for (i in 0 until view.childCount) yieldAll(descendants(view.getChildAt(i)))
+            }
+        }
+        fun buttons() = descendants(activity.window.decorView).filterIsInstance<android.widget.Button>().toList()
+        fun latestDialog() = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        try {
+            versions.invoke(activity, latest.name, listOf(older, latest, selected), null, browse.newInstance(false))
+            assertTrue(descendants(activity.window.decorView).filterIsInstance<android.widget.TextView>()
+                .any { it.text == "1.10" })
+            assertEquals(listOf("create record", "visit website", "previous versions · offline", "delete offline"),
+                buttons().map { it.text.toString() }.filterNot { it == "back" || it == "settings" })
+            buttons().single { it.text == "delete offline" }.performClick()
+            val picker = latestDialog()
+            val list = picker.listView
+            assertEquals(listOf("Abyss 1.2", "Abyss 1.1.1"), (0 until list.count).map { list.adapter.getItem(it) })
+            list.performItemClick(list.getChildAt(0), 0, list.adapter.getItemId(0))
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            val confirmation = latestDialog()
+            assertFalse(picker.isShowing)
+            assertEquals("Delete the offline installer for Abyss 1.2?",
+                org.robolectric.Shadows.shadowOf(confirmation).title)
+            assertTrue(requireNotNull(selected.local).exists())
+            confirmation.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).performClick()
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertFalse(confirmation.isShowing)
+            assertTrue(buttons().any { it.text == "delete offline" })
+            assertTrue(selected.local.exists())
+        } finally {
+            controller.pause().stop().destroy()
+        }
     }
 
     @Test
@@ -825,7 +1124,10 @@ class LibraryTest {
         val activity = controller.get()
         val method = Jukebox::class.java.declaredMethods.single { it.name == "browse" }
         method.isAccessible = true
-        method.invoke(activity, emptyList<Release>(), null, "", "", true)
+        val state = Jukebox::class.java.declaredClasses.single { it.simpleName == "CatalogViewState" }
+        val view = state.getDeclaredConstructor(Boolean::class.javaPrimitiveType)
+            .apply { isAccessible = true }.newInstance(false)
+        method.invoke(activity, null, view, library(), null)
         fun buttons(v: android.view.View): List<android.widget.Button> = when (v) {
             is android.widget.Button -> listOf(v)
             is android.view.ViewGroup -> (0 until v.childCount).flatMap { buttons(v.getChildAt(it)) }

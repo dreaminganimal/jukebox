@@ -21,7 +21,12 @@ data class Release(
     val pickedFile: Boolean = false,
     val hubUrl: String = "",
     val website: String = "",
+    val categories: Set<String> = emptySet(),
+    val offlineReady: Boolean = local != null,
+    val description: String = "",
 ) {
+    val projectKey get() = "${repo.lowercase(java.util.Locale.ROOT)}|${name.lowercase(java.util.Locale.ROOT)}"
+
     val canInstall get() = local != null || url.isNotBlank() || hubUrl.isNotBlank()
 
     val title
@@ -57,10 +62,13 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
         }
     }
 
+    internal fun cachedHub(): List<Release>? =
+        runCatching { parse(JSONObject(String(cache.readFully()))) }.getOrNull()
+
     private fun online(refresh: Boolean = false): List<Release> {
         val prefs = shelf.ctx.getSharedPreferences("catalog", 0)
         val now = System.currentTimeMillis()
-        val cached = runCatching { parse(JSONObject(String(cache.readFully()))) }.getOrNull()
+        val cached = cachedHub()
         // v1 stored "attempt" before opening the connection, even when it was offline.
         // Only a complete usable catalog earns the daily refresh interval.
         val lastSuccess = prefs.getLong("success", cache.baseFile.lastModified())
@@ -129,6 +137,8 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
                         row.optString("author"),
                         hubUrl = hubUrl,
                         website = website,
+                        categories = firmwareTags(row.opt("kind"), row.opt("kinds")),
+                        description = (row.opt("what") as? String).orEmpty().trim(),
                     )
         }
         j.optJSONObject("stock")?.let { row ->
@@ -172,48 +182,129 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
         else -> releaseForProduct(product)?.name
     }
 
-    fun list(chip: String, refresh: Boolean = false): List<Release> {
-        val available = online(refresh).associateBy { it.hash }.toMutableMap()
+    private data class LocalInstaller(val hash: String, val product: String)
+
+    private fun identifyInstaller(file: DocumentFile): LocalInstaller {
+        val stamp = file.lastModified()
+        val size = file.length()
+        val index = shelf.ctx.getSharedPreferences("catalog-local-installers", 0)
+        val key = file.uri.toString()
+        if (stamp > 0 && size > 0) {
+            val cached = runCatching { index.getString(key, null)?.let(::JSONObject) }.getOrNull()
+            if (cached?.optLong("stamp") == stamp && cached.optLong("size") == size) {
+                return LocalInstaller(cached.getString("hash"), cached.getString("product"))
+            }
+        }
+        val pkg = FirmwarePackage.inspect(shelf.bytes(file))
+        val product = pkg.identity.toString()
+        if (stamp > 0 && size > 0) index.edit().putString(key, JSONObject()
+            .put("stamp", stamp).put("size", size).put("hash", pkg.sha256).put("product", product).toString()).apply()
+        return LocalInstaller(pkg.sha256, product)
+    }
+
+    fun list(chip: String?, refresh: Boolean = false): List<Release> {
+        return withLocalInstallers(online(refresh))
+            .filter { chip == null || it.chip != "old" || chip == "old" }
+    }
+
+    internal fun withLocalInstallers(catalog: List<Release>): List<Release> {
+        val published = catalog.associateBy { it.hash }
+        val available = published.toMutableMap()
+        val bundled = identityTitles.values.flatten().distinctBy { it.hash }
+        val exact = bundled.associateBy { it.hash }
+        val projects = (catalog + bundled).groupBy { firmwareNameKey(it.name) }
+        val preference = compareBy<Release> { it.repo.isNotBlank() }
+            .thenBy { firmwareNameKey(it.name) in projects }
+            .thenBy { it.version.isNotBlank() }
+            .thenBy { it.local?.parentFile?.uri?.let { parent -> parent != shelf.firmware.uri } == true }
         var invalid = 0
-        for (file in
-            shelf.firmwareFiles().filter { it.name?.endsWith(".fwsc", true) == true }) {
-            val item =
-                runCatching {
-                        val pkg = FirmwarePackage.inspect(shelf.bytes(file))
-                        val known =
-                            available[pkg.sha256]
-                                ?: shelf.ctx
-                                    .getSharedPreferences("packages", 0)
-                                    .getString(pkg.sha256, null)
-                                    ?.let {
-                                        val j = JSONObject(it)
-                                        Release(
-                                            j.getString("name"),
-                                            j.getString("version"),
-                                            pkg.sha256,
-                                            pkg.identity.toString(),
-                                            j.getString("chip"),
-                                            j.optString("repo"),
-                                            website = j.optString("website"),
-                                        )
-                                    }
-                        (known
-                                ?: Release(
-                                    file.name!!.dropLast(5),
-                                    pkg.identity.version,
-                                    pkg.sha256,
-                                    pkg.identity.toString(),
-                                    "unknown",
-                                ))
-                            .copy(local = file)
-                    }
-                    .getOrNull()
-            if (item != null) available[item.hash] = item else invalid++
+        for (file in shelf.firmwareFiles().filter { it.name?.endsWith(".fwsc", true) == true }) {
+            val item = runCatching {
+                val pkg = identifyInstaller(file)
+                val known = published[pkg.hash] ?: exact[pkg.hash]
+                describeLocal(file, pkg, known, projects)
+            }.getOrNull()
+            if (item == null) invalid++
+            else {
+                val previous = available[item.hash]
+                if (previous?.local == null || preference.compare(item, previous) > 0) available[item.hash] = item
+            }
         }
         if (invalid > 0) status += " $invalid unreadable package(s)."
         return available.values
-            .filter { it.chip != "old" || chip == "old" }
-            .sortedBy { it.name.lowercase() }
+            .sortedWith(compareBy<Release> { it.name.lowercase(java.util.Locale.ROOT) }.then(newestFirmwareFirst))
+    }
+
+    private fun storedRelease(hash: String, product: String): Release? = runCatching {
+        val j = shelf.ctx.getSharedPreferences("packages", 0).getString(hash, null)?.let(::JSONObject) ?: return null
+        Release(j.getString("name"), j.getString("version"), hash, product, j.getString("chip"),
+            j.optString("repo"), author = j.optString("author"), website = j.optString("website"),
+            categories = readFirmwareTags(j), description = j.optString("description"))
+    }.getOrNull()
+
+    private fun describeLocal(
+        file: DocumentFile,
+        pkg: LocalInstaller,
+        exact: Release?,
+        projects: Map<String, List<Release>>,
+    ): Release {
+        fun project(key: String): Release? {
+            val matches = projects[key].orEmpty()
+            val repos = matches.map { it.repo.lowercase(java.util.Locale.ROOT) }.filter(String::isNotBlank).distinct()
+            return if (repos.size <= 1) matches.firstOrNull { it.repo.isNotBlank() } ?: matches.firstOrNull()
+            else null
+        }
+        val (fileTitle, fileVersion) = installerNameAndVersion(requireNotNull(file.name), pkg.hash)
+        val saved = storedRelease(pkg.hash, pkg.product)?.takeUnless {
+            fileVersion.isNotBlank() && (it.version.isBlank() || it.version == pkg.product.substringAfter('_'))
+        }
+        val label = exact ?: saved ?: Release(fileTitle, fileVersion, pkg.hash, pkg.product, "unknown")
+        val canonical = project(firmwareNameKey(label.name)) ?: if (exact == null && saved == null) {
+            // Some installers omit the instrument suffix used in the catalog title.
+            project(firmwareNameKey(label.name) + "1")
+                ?: label.name.takeIf { Regex(".*[-_ ]1$").matches(it) }
+                    ?.dropLast(2)?.let { project(firmwareNameKey(it)) }
+                ?: if (LoomRelease.parse(FirmwareIdentity("FM-1", pkg.product.substringAfter('_'))) != null)
+                    project("loom8") else null
+        } else null
+        val sameProject = canonical?.takeIf {
+            label.repo.isBlank() || it.repo.isBlank() || label.repo.equals(it.repo, true)
+        }
+        return label.copy(
+            name = sameProject?.name ?: label.name,
+            repo = label.repo.ifBlank { sameProject?.repo.orEmpty() },
+            author = label.author.ifBlank { sameProject?.author.orEmpty() },
+            website = label.website.ifBlank { sameProject?.website.orEmpty() },
+            categories = label.categories + sameProject?.categories.orEmpty(),
+            description = label.description.ifBlank { sameProject?.description.orEmpty() },
+            product = pkg.product,
+            local = file,
+            offlineReady = offlineReady(pkg, label.repo.ifBlank { sameProject?.repo.orEmpty() }),
+        )
+    }
+
+    private fun offlineReady(pkg: LocalInstaller, repo: String): Boolean {
+        fun has(folder: String, vararg files: String): Boolean {
+            val directory = shelf.firmware.findFile(folder) ?: return false
+            return files.all { directory.findFile(it)?.isFile == true }
+        }
+        val vnl = runCatching { VnlReleases.version(pkg.hash, pkg.product, repo) }.getOrElse { return false }
+        if (vnl != null) return has("VNL-1-$vnl", "vnl-1-$vnl-bank.bin")
+        val loom = LoomRelease.parse(FirmwareIdentity("FM-1", pkg.product.substringAfter('_')))
+        if (loom != null) {
+            val known = knownLoomReleases()[pkg.hash]
+            return has(loom.folder, "factory.bin") &&
+                (known != null || has(loom.folder, "factory.json")) &&
+                (known?.resource != true || has(loom.folder, "loom-${loom.label}-res.bin"))
+        }
+        if (pkg.product == "FM-1_123" || repo.equals("HistoryOfSky/m-pyre", true)) {
+            if (pkg.hash == "aa6ed19b0cc13b703cfefb5fb972cb8e4f881a93894eba2d72944447e7430728")
+                return has("M-PYRE-1.0.3", "soundpack.bin")
+            val version = identityTitles[pkg.product].orEmpty().firstOrNull { it.hash == pkg.hash }?.version
+                ?: return false
+            return has(safeName("M-PYRE-$version"), "soundpack.bin", "soundpack.json")
+        }
+        return true
     }
 
     // GitHub attests the asset digest. Chip support remains unknown unless the hub indexed these
@@ -260,7 +351,7 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
                     )
             }
         }
-        val indexed = online().associateBy { it.hash }
+        val indexed = cachedHub().orEmpty().associateBy { it.hash }
         return found.distinctBy { it.hash }.map { indexed[it.hash] ?: it } to
             (releases.length() == 30)
     }
@@ -270,15 +361,84 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
         val known = if (pkg.sha256 == FlashWritePlan.STOCK_V15)
             Release("M-VAVE stock", "015", pkg.sha256, pkg.identity.toString(), "any")
         else identityTitles[pkg.identity.toString()].orEmpty().lastOrNull { it.hash == pkg.sha256 }
-        val saved = shelf.ctx.getSharedPreferences("packages", 0).getString(pkg.sha256, null)?.let(::JSONObject)
-        val release = known ?: Release(
-            saved?.optString("name") ?: file.name.orEmpty().substringBeforeLast('.'),
-            saved?.optString("version") ?: pkg.identity.version, pkg.sha256, pkg.identity.toString(),
-            saved?.optString("chip") ?: "unknown",
-        )
+        val projects = (cachedHub().orEmpty() + identityTitles.values.flatten()).groupBy { firmwareNameKey(it.name) }
+        val release = describeLocal(file, LocalInstaller(pkg.sha256, pkg.identity.toString()), known, projects)
         require(release.chip != "old" || chip == "old") { "This firmware requires an old-chip FM-1." }
         return release.copy(local = file, pickedFile = true)
     }
+
+    internal fun associateHistorical(releases: List<Release>, local: List<Release>): List<Release> {
+        val byHash = local.filter { it.local != null }.associateBy { it.hash }
+        return releases.map { release ->
+            val saved = byHash[release.hash] ?: return@map release
+            release.copy(
+                product = release.product.ifBlank { saved.product },
+                chip = release.chip.takeUnless { it == "unknown" } ?: saved.chip,
+                local = saved.local,
+                offlineReady = saved.offlineReady,
+                author = release.author.ifBlank { saved.author },
+                website = release.website.ifBlank { saved.website },
+                categories = release.categories + saved.categories,
+                description = release.description.ifBlank { saved.description },
+            ).also(::rememberPackage)
+        }
+    }
+
+    internal fun deleteOffline(versions: List<Release>) {
+        val selected = versions.associateBy { it.hash }
+        val files = shelf.firmwareFiles().mapNotNull { file ->
+            if (file.name?.endsWith(".fwsc", true) != true) return@mapNotNull null
+            val candidate = if (versions.any { it.local?.uri == file.uri }) true
+                else runCatching { identifyInstaller(file).hash in selected }.getOrDefault(false)
+            if (!candidate) return@mapNotNull null
+            val hash = FirmwarePackage.sha256(shelf.bytes(file))
+            val release = selected[hash] ?: return@mapNotNull null
+            file to release
+        }
+        check(files.isNotEmpty()) { "The offline installer is no longer available." }
+        for ((parent, copies) in files.groupBy { it.first.parentFile }) {
+            val uris = copies.map { it.first.uri }.toSet()
+            val release = copies.first().second
+            val folderName = parent?.name.orEmpty()
+            val identity = FirmwareIdentity("FM-1", release.product.substringAfter('_'))
+            val vnl = runCatching { VnlReleases.version(release.hash, release.product, release.repo) }.getOrNull()
+            val managed = archiveFolder(release, identity, vnl)
+            val dedicated = parent != null && parent.uri != shelf.firmware.uri &&
+                (folderName == managed ||
+                    firmwareNameKey(folderName) == firmwareNameKey("${release.name} ${release.versionKey}"))
+            val children = if (dedicated) requireNotNull(parent).listFiles().toList() else emptyList()
+            val exclusive = children.isNotEmpty() && children.none {
+                it.name?.endsWith(".fwsc", true) == true && it.uri !in uris
+            }
+            val companions = if (exclusive) children.filter {
+                it.isFile && companionOf(folderName, it.name.orEmpty())
+            } else emptyList()
+            if (exclusive && children.all { it.uri in uris || it in companions }) {
+                check(requireNotNull(parent).delete()) { "Could not delete $folderName." }
+            } else {
+                for (file in copies.map { it.first } + companions) {
+                    check(file.delete()) { "Could not delete ${file.name}." }
+                }
+            }
+        }
+    }
+
+    private fun companionOf(folder: String, file: String): Boolean = when {
+        folder.startsWith("LOOM-8-") -> file in setOf("factory.bin", "factory.json",
+            "loom-${folder.removePrefix("LOOM-8-")}-res.bin")
+        folder.startsWith("VNL-1-") -> file == "vnl-1-${folder.removePrefix("VNL-1-")}-bank.bin"
+        folder.startsWith("M-PYRE-") -> file in setOf("soundpack.bin", "soundpack.json")
+        else -> file.equals("soundpack.bin", true) || file.equals("factory.bin", true)
+    }
+
+    private fun archiveFolder(release: Release, identity: FirmwareIdentity, vnl: String?): String? =
+        LoomRelease.parse(identity)?.folder ?: when {
+            vnl != null -> "VNL-1-$vnl"
+            release.hash == "aa6ed19b0cc13b703cfefb5fb972cb8e4f881a93894eba2d72944447e7430728" -> "M-PYRE-1.0.3"
+            identity.toString() == "FM-1_123" || release.repo.equals("HistoryOfSky/m-pyre", true) ->
+                safeName("M-PYRE-${release.version}")
+            else -> null
+        }
 
     private data class PublishedLoom(
         val version: String,
@@ -375,6 +535,25 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
         return parsed
     }
 
+    internal fun prepareVnlBank(
+        firmware: FirmwarePackage,
+        repo: String,
+        fetch: (String, Int, Boolean) -> ByteArray = ::download,
+    ): VnlBank? {
+        val version = VnlReleases.version(firmware, repo) ?: return null
+        val folder = shelf.folder(shelf.firmware, "VNL-1-$version")
+        val name = "vnl-1-$version-bank.bin"
+        val existing = folder.findFile(name)
+        val bytes = if (existing != null) shelf.bytes(existing, VnlBank.SIZE)
+            else fetch("https://github.com/${VnlReleases.REPO}/releases/download/v$version/$name", VnlBank.SIZE, true)
+        require(platformSha256(bytes) == VnlReleases.BANK_HASH) {
+            "The VNL-1 sample bank checksum does not match the release."
+        }
+        val bank = VnlBank(bytes)
+        if (existing == null) shelf.put(folder, name, bytes)
+        return bank
+    }
+
     internal fun prepareSoundPack(r: Release, firmware: FirmwarePackage): SoundPack? {
         if (firmware.identity.toString() != "FM-1_123" &&
             !r.repo.equals("HistoryOfSky/m-pyre", true)) return null
@@ -425,7 +604,7 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
             )
         }
         val data = when {
-            r.local != null -> verify(shelf.bytes(r.local))
+            r.local?.isFile == true -> verify(shelf.bytes(r.local))
             r.url.isBlank() -> verify(fetch(r.hubUrl))
             r.hubUrl.isBlank() -> verify(fetch(r.url))
             else -> try {
@@ -442,17 +621,11 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
         }
         val pkg = FirmwarePackage.inspect(data)
         val loom = LoomRelease.parse(pkg.identity)
-        if (r.local == null || r.pickedFile || loom != null) {
+        val vnl = VnlReleases.version(pkg, r.repo)
+        if (r.local?.isFile != true || r.pickedFile || loom != null || vnl != null) {
             val name = loom?.let { "loom-${it.label}" }
                 ?: safeName(if (r.pickedFile) r.local!!.name!!.substringBeforeLast('.') else r.title)
-            val folder = when {
-                loom != null -> shelf.folder(shelf.firmware, loom.folder)
-                r.hash == "aa6ed19b0cc13b703cfefb5fb972cb8e4f881a93894eba2d72944447e7430728" ->
-                    shelf.folder(shelf.firmware, "M-PYRE-1.0.3")
-                pkg.identity.toString() == "FM-1_123" || r.repo.equals("HistoryOfSky/m-pyre", true) ->
-                    shelf.folder(shelf.firmware, safeName("M-PYRE-${r.version}"))
-                else -> shelf.firmware
-            }
+            val folder = archiveFolder(r, pkg.identity, vnl)?.let { shelf.folder(shelf.firmware, it) } ?: shelf.firmware
             val existing = folder.findFile("$name.fwsc")
             if (existing == null || !shelf.bytes(existing).contentEquals(data)) {
                 val file = if (existing == null) "$name.fwsc" else "$name-${r.hash}.fwsc"
@@ -461,6 +634,11 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
                 else check(shelf.bytes(same).contentEquals(data))
             }
         }
+        rememberPackage(r)
+        return data
+    }
+
+    private fun rememberPackage(r: Release) {
         shelf.ctx
             .getSharedPreferences("packages", 0)
             .edit()
@@ -471,10 +649,10 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
                     .put("version", r.version)
                     .put("chip", r.chip)
                     .put("repo", r.repo)
-                    .put("website", r.website)
+                    .put("author", r.author).put("description", r.description)
+                    .put("website", r.website).put("categories", JSONArray(r.categories))
                     .toString(),
             )
             .apply()
-        return data
     }
 }
