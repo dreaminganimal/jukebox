@@ -19,9 +19,9 @@ jukebox is an Android app for quickly and easily switching between firmware on t
 - **Where are my files?** Navigate to your library folder (default `Downloads/jukebox`). `records/` holds your device profiles and backups. `firmware/` holds installers you’ve downloaded or added yourself. Copy the whole library folder to take it with you.
 
 <p align="center">
-  <a href="docs/images/jukebox-records.png"><img src="docs/images/jukebox-records.png" width="300" alt="jukebox on Android showing the active PERF-1 firmware and four saved records"></a>
-  <br>
-  <em>A device profile showing the active firmware and saved records.</em>
+  <a href="docs/images/jukebox-records.png"><img src="docs/images/jukebox-records.png" width="220" alt="Records screen showing the active PERF-1 firmware and four saved records"></a>
+  <a href="docs/images/jukebox-firmware-library.png"><img src="docs/images/jukebox-firmware-library.png" width="220" alt="Firmware library with search, filters, offline installers, and a favorite"></a>
+  <a href="docs/images/jukebox-switching-records.png"><img src="docs/images/jukebox-switching-records.png" width="220" alt="Switching records checklist showing the saved backup and live flashing progress"></a>
 </p>
 
 ## Get Started
