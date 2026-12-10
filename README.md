@@ -34,6 +34,8 @@ jukebox is an Android app for quickly and easily switching between firmware on t
 
 On your first switch, jukebox saves the existing setup under the detected firmware name when available.
 
+See the [jukebox manual](docs/manual.md) for backups, firmware browsing, and troubleshooting.
+
 ## Build from Source
 
 Use JDK 17, Android SDK Platform 35, and Android SDK Build Tools 35.0.0.

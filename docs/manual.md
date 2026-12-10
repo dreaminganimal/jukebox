@@ -1,99 +1,58 @@
-# jukebox
+# jukebox manual
 
-A USB host Android app for switching an M-VAVE FM-1 between named records. Each record has an independent history of complete 1 MiB flash snapshots. The phone holds the library. The instrument runs the selected firmware.
+jukebox switches firmware on the M-VAVE FM-1 over USB. A **record** is a saved firmware setup with its own backup history, including presets, songs, and projects stored on the FM-1.
 
-## First connection
+## Connect your FM-1
 
-Use an Android 13 or newer phone with USB host and MIDI support and a data-capable USB cable. Open jukebox and connect one FM-1 running in normal instrument mode. On first launch, jukebox prepares `Downloads/jukebox`. Tap **proceed**, then **Use this folder** and **Allow** in Android’s folder picker. If the picker opens elsewhere, select **Downloads → jukebox**. Existing installations keep their configured library. Settings can change this location. Choosing another folder opens that library. Existing files stay where they are.
+- Install the APK from [Releases](https://github.com/dreaminganimal/jukebox/releases). Use Android 13 or newer and a data-capable USB cable. Your phone or tablet needs USB host and MIDI support.
+- On first launch, tap **proceed**, then **Use this folder → Allow**. If Android opens somewhere else, select **Downloads → jukebox**.
+- Connect one FM-1. Select its profile or tap **+ new device** and choose its name, chip generation, and icon.
+- On the first transfer, jukebox checks the flash chip and pairs the profile with the physical unit. If you selected the wrong profile, choose the correct one before continuing.
 
-Tap your device profile or **+ new device**, enter a name, and select the old Puya or new UC25HQ80 chip. The app checks the FM-1 MIDI identity before showing the picker. On its first transfer it binds the profile to the physical flash UID and checks the chip. Subsequent writes require that same UID. Android may ask for USB access again when the FM-1 enters download mode.
+## Create, back up, or switch records
 
-## Manual download mode
+- **Create a record.** Tap **+ new record**, pick a firmware, and tap **create record**. For an older installer, choose it under **previous versions**. Name the record and tap **create and load**. The first switch also saves the setup already on your FM-1.
+- **Back up the current record.** Tap the record marked “on device”, then **proceed**. Jukebox saves a verified backup and restarts into the same firmware.
+- **Switch to another record.** Tap it, then **proceed** to load its latest backup. To restore an earlier state, use **⋯ → backup history**, pick a dated backup, and tap **proceed**.
+- **Choose where a backup goes.** If jukebox finds one matching record, it uses it. If several match, pick one or tap **+ new record**. If none match, name a new record for the backup. The original operation continues after the backup is saved.
+- **Duplicate a record.** Tap **⋯ → duplicate** and name the copy. This copies its saved backups and artwork. The firmware on your FM-1 stays as it is.
+- **Update the current firmware.** On the active record, tap **⋯ → update firmware**. Tap **update** for the newest version, or select an older version under **previous versions** to start. Jukebox requires a compatible storage layout and preserves the saved data area. The firmware determines how it reads that data. Your outgoing backup is still available if you want to go back.
+- **Import a file.** Tap **+ new record → from file**. Choose a `.fwsc` installer or a full 1 MiB `.bin` backup. You can import a backup from another FM-1 without its JSON sidecar. The selected device still gets backed up and checked before writing.
 
-A record switch waits up to five seconds for the FM-1 to enter download mode automatically. If the manual prompt appears, put the FM-1 in download mode and tap **proceed**, or tap **cancel** to stop. The manual prompt stays open until you choose. On an FM-1 with m-bootloader, hold REC while powering on. A different unit prompts you to reconnect the selected one. Pairing an unbound profile after a manual transition requires confirmation.
+## Browse the firmware library
 
-When one instrument is already attached in download mode, jukebox automatically starts a temporary RAM loader and reads flash to verify the FM-1, its chip, and its physical UID. The usual device picker opens, with the paired profile marked **connected**. Tap it to see its records. For a new unit, pair a compatible unbound profile or create one. Opening the library writes no device flash. A verified full-image match to a record's latest backup can show **on device**. The recovery library keeps its verified USB connection open. Selecting a target rechecks the attachment and reads the physical UID on that same connection and takes the usual double-read backup before writing. Firmware-only operations still require a supported flash layout and bootloader.
+- With the FM-1 unplugged, tap **firmware library** to browse. To install a version, connect your FM-1, select its profile, and open **+ new record**.
+- Use **search firmware** or **filter**. Pick one category and optionally turn on **offline** or **favorites**. Tap the star on a firmware page to favorite the whole project.
+- Tap **refresh list** to check for Hub updates and scan your firmware folder for installers you added yourself. Firmware descriptions and categories are available from the saved catalog offline.
+- A library row marked “offline” has at least one version ready to install offline. Check the label beside the version or open **previous versions** to see which one.
+- To remove an installer, tap **delete offline**, choose the version, and tap **proceed**. This removes its local installer files and leaves records and backups intact.
 
-## Catalog identity and USB access
+## Follow a transfer
 
-A unique full product ID can supply a display title from the bundled Firmware Hub metadata or the most recent successful catalog refresh. Shared IDs and short family codes remain unresolved by catalog lookup. The package fingerprint and live editor label remain independent sources of identification. USB attach handling includes the recovery interface so Android can remember the user's choice of jukebox on phones that offer a default handler.
+- A checkmark means a step is complete. The arrow and bright text show what’s happening now.
+- Jukebox reads and verifies the outgoing flash backup before it writes new firmware. Some installers then use USB MIDI to load extra components before final verification.
+- Keep the FM-1 powered and connected through verification and reconnect. Android may ask for USB access again when the FM-1 changes USB modes.
+- The checklist stays visible while jukebox waits for the FM-1 to reconnect. If the wait times out, reconnect the FM-1 and choose its profile.
 
-## Firmware recognition
+<p align="center">
+  <a href="#jukebox-progress-preview"><img src="images/jukebox-switching-records.png" width="220" alt="Switching records with the outgoing backup saved and loading and verification in progress"></a>
+</p>
 
-When a restored record has only a raw product ID, jukebox checks it again on the next outgoing backup. The same recognition rules apply to every firmware. For a saved raw-ID backup, jukebox verifies the backup and matches the application bytes against valid FWSC packages in the shared firmware folder. A unique package supplies its saved release title or its local filename. Multiple distinct matching packages leave the ID unresolved. Displaying a recognized title in the library preserves the original backup and sidecar.
+## Troubleshoot a connection or transfer
 
-## Firmware labels
+- **Manual download mode.** If prompted, turn off the FM-1. With m-bootloader installed, hold **REC** while powering it back on, then tap **proceed**. Tap **cancel** if you can’t enter download mode. You can also connect an FM-1 that’s already in download mode and choose its profile.
+- **Install m-bootloader.** Connect the FM-1 and select its profile, then choose **settings → install m-bootloader → proceed**. Jukebox saves a verified backup, installs m-bootloader 2.4 on eligible stock units, and restarts into the current firmware. If offered during a switch, **ignore** skips it once and **ignore always** suppresses future offers for that unit.
+- **After a failure.** Open **settings → error log → copy** to get the latest error for a [GitHub issue](https://github.com/dreaminganimal/jukebox/issues). If the FM-1 can start, reconnect and select its profile. If it can’t, use its supported recovery route with your verified backup. Jukebox keeps any outgoing backup it verified before the failure.
 
-Before entering recovery, jukebox uses FM-1 Backup & Restore’s read-only MIDI label queries for SHRUB and Felucca-compatible editor ports, including JIANT. An outgoing backup can carry the editor label in its filename and JSON. The raw update identity is retained for reconnecting. If the firmware gives no label, jukebox uses a known record title, a matching offline package, or the raw identity. Recognition requires no internet. Previously saved files retain their original names and metadata.
+## Move or recover your library
 
-## Reconnecting and list order
+- Copy the entire library folder, normally `Downloads/jukebox`. On another phone or after reinstalling, grant access to that folder or select it in **settings → choose folder**. Choosing a different folder leaves your old library where it is.
+- `firmware/` holds installers and any companion files. `records/` holds a folder for each device, then a folder for each record. Keep the profile and record JSON files so jukebox can recover the device binding, record identity, and artwork.
+- Each timestamped `.bin` holds the full flash image. Keep it with its matching `.json`, which includes the checksum and device information used to verify the backup. Byte-identical consecutive backups in the same record keep the newest timestamp.
+- To move a record, copy its whole folder, including `record.json`. To restore its contents onto another physical FM-1, import its BIN through **+ new record → from file**.
 
-The transfer finishes after flash verification and restart. jukebox releases the recovery connection, then looks for the returning instrument over MIDI. PERF-1 reports its family to the standard identity query and its full version to an extended query. Stock firmware can use its standard reply. A prompt return with a matching identity reopens the selected profile. A late return opens the device picker. The “on device” label uses the selected profile’s last verified record and the running firmware identity. Full flash contents and physical UID are checked again before switching.
+## Technical notes
 
-Device and record creation appear first. Profiles follow in last-selected order. The current record leads the record list, followed by the most recently loaded records. For older records without a usage timestamp, jukebox uses the latest backup time. Older profiles without selection history start in alphabetical order.
-
-[PERF-1 v1.1.0 MIDI handshake](https://github.com/deamonSLINKY/PERF-1/blob/v1.1.0/firmware/src/ota.c)
-
-## Switching records
-
-- **+ new record** opens the online/offline catalog. Choose a firmware, version, and record name. The first switch automatically captures the existing setup under the detected firmware name when available. **visit website** opens the firmware project site.
-- **+ new record → from file** opens the Android file picker. Select an FM-1 FWSC to install and cache in the shared firmware folder, or a full 1 MiB BIN to import a saved setup from any unit. The BIN needs no JSON sidecar. jukebox backs up the selected physical unit, keeps its bootloader and factory sector, preserves declared pairing and calibration areas, and stores the verified installed image under the destination record. If the incoming layout cannot retain an existing pairing or calibration area, the import stops before writing.
-- Tap a record, then **proceed**, to load its latest complete backup. For the record marked **on device**, **proceed** saves a verified backup and restarts into the same firmware without writing flash. Every outgoing capture gets a new timestamp. After verifying the new BIN and JSON, jukebox removes the preceding backup pair in that record if it belongs to the same unit and its full image is byte-identical. A single changed byte keeps both snapshots. A different application fingerprint is captured separately if the instrument was reflashed elsewhere.
-- **⋯ → backup history** loads a particular saved state. **rename** renames the folder. **delete record** confirms before deleting the record directory and its contents.
-- **⋯ → update firmware** on the current record selects a release from the same known family. The flasher requires a matching recognized storage map and retains bytes outside the application region. Project interpretation after boot depends on the target firmware.
-- A new record starts from the package with omitted firmware-owned storage initialized to the erased state. The write excludes the bootloader and factory sector, and retains recognized pairing and calibration regions at matching locations. A record restore likewise keeps the instrument's current bootloader and factory sector.
-
-## Optional m-bootloader installation
-
-After connecting an FM-1 and selecting its profile, open **settings → install m-bootloader**. Confirm the named device to save a verified full backup, install the bundled m-bootloader 2.4, verify it, and restart into the existing firmware. The standalone installer is offered for recognized stock V15 or V16 bootloaders on the supported FM-1 chips. A unit that already has m-bootloader skips installation.
-
-During a firmware switch, jukebox may also offer m-bootloader on an eligible stock unit. **ignore** skips the offer once. **ignore always** suppresses future offers for that physical FM-1. Keep the device powered and connected while a bootloader write is in progress.
-
-## Storage and interoperability
-
-```text
-jukebox/
-  firmware/                        shared .fwsc packages
-  records/
-    Pink/
-      device.json                  manually selected chip
-      unit.json                    bound physical unit ID
-      Live set/
-        record.json                stable identity across renames
-        <firmware>_<timestamp>.bin
-        <firmware>_<timestamp>.json
-```
-
-The BIN is raw flash in device order. Keep it alongside the matching JSON when copying to another tool. The sidecar uses M-Flasher field names, including the full-image SHA-256, unit ID, chip key and JEDEC ID, plus jukebox capture time and firmware family. This format was checked against M-Flasher source and a local M-Flasher+ 1.0.3 sidecar. Physical restore interoperability still needs testing. M-Flasher+ backups with these fields can be placed in a record folder.
-
-The app discovers moved record folders and manually added packages on opening the corresponding library. Keep **record.json** when renaming or moving a record. Device icons and album art are saved in **device.json** and **record.json**. If you’re upgrading, open jukebox after installing the update to migrate existing artwork choices before uninstalling. A file's recorded device identity still applies after moving it. Removing a record leaves all shared firmware in place.
-
-The Firmware Hub catalog refreshes daily or when refresh is tapped. Jukebox checks packages against the release digest. If the GitHub asset is missing or unavailable, jukebox tries the Hub’s direct package for the exact version. For indexed GitHub release assets, **previous versions** finds matching filenames with published SHA-256 digests. History and offline duplicates are grouped by package hash. Some builds are distributed through maker-specific installers. These can be imported by placing a standalone .fwsc in the firmware folder. An unknown chip-support label requires explicit selection. Without a network connection, downloaded packages and existing records work locally.
-
-## Transfer behavior
-
-The USB session reads flash twice, compares both reads, writes the backup pair through the selected folder provider, flushes and rereads the files, then authorizes a bounded sector plan. Before the first erase, the writer checks the current image again. It reads back each changed sector and compares the final full image to the planned target. It then requests a restart and checks the MIDI identity. A foreground transfer service keeps the operation running while the screen is off.
-
-An interrupted write leaves the outgoing verified files in place. The operation never silently resumes against a reconnected device. If the instrument can boot, reconnect and select its profile again. If the unit cannot start, use M-Flasher or M-Flasher+ with the saved BIN/JSON pair and the instrument's supported recovery route. Some custom firmware cannot enter download mode or identify itself over MIDI. Such units require a supported recovery route before jukebox can manage them. Bench validation on both physical chip generations remains outstanding.
-
-## Building
-
-Use JDK 17, Android SDK Platform 35 and Build Tools 35.0.0. Open this directory in Android Studio, or run the included Gradle wrapper with the SDK configured.
-
-```sh
-./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
-```
-
-The optional published-firmware fixture tests use the directory named by `JUKEBOX_FIXTURES`. The included fixture script fetches and checksums stock V15, stock V16, and Felucca 1.8.4. jukebox bundles m-bootloader 2.4 and a temporary RAM loader. User flash images and full firmware packages are fetched or imported separately.
-
-The Android activity is in Jukebox.kt. Shelf.kt manages portable files, Catalog.kt handles discovery and caching, Switch.kt owns transfer state, and the remaining engine files implement the protocol and flash verification. Upstream source revision references and license texts are in [notices/](../notices/).
-
-## Device profiles and USB diagnostics
-
-Use the ⋯ beside a device to edit its name and selected flash chip. Renaming moves the device folder together with its records and unit binding. The delete confirmation removes the entire selected profile folder, including any manually added files inside it. The firmware collection is shared.
-
-After a transfer failure, open settings → USB diagnostics → copy. The most recent failure report is saved locally across app restarts. For a failed USB command it includes the opcode, previous successful opcode, stage, elapsed time and endpoint information. A missing status reply also includes the actual lengths Android returned during the data and status phases.
-
-## Android recovery connection
-
-For a normal FM-1 identified and rebooted by jukebox, the app now follows FM-1 Backup & Restore’s Android startup sequence. It confirms the ROM inquiry, opens a fresh USB handle, uploads a hash-checked RAM loader, sends one jump, closes the handle and independently verifies the loader on reconnection. Firmware-owned flash is untouched during startup. A lost jump reply does not cause a second upload. The post-jump checks include loader identity, NOR type, size, JEDEC, a 256-byte read, chip key and physical UID. Failed BOT transactions invalidate the handle. jukebox keeps its UID-capable m-bootloader RAM binary and matching reset routine. Manual entry also checks the recovery inquiry, physical unit and flash layout.
+- Jukebox checks the physical UID and flash layout before a write. It compares two flash reads, verifies the saved backup, and reads the written image back. Firmware switches and restores preserve the bootloader and factory sector. A standalone m-bootloader install is a separate confirmed operation.
+- Full flash BINs and JSON sidecars are designed for M-Flasher interoperability. Use the supported recovery procedure for the tool and FM-1 you’re working with.
+- For build instructions and upstream credits, see the [README](../README.md#build-from-source) and [third-party notices](../notices/).
