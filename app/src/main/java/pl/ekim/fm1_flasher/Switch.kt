@@ -188,6 +188,8 @@ class Instrument(private val ctx: Context) {
         loomBank: LoomBank?,
         loomResource: FlashResource?,
         vnlBank: VnlBank?,
+        shrubPresets: Pair<ShrubPresetBank, String>?,
+        presetsLoaded: (Int) -> Unit,
         report: (String) -> Unit,
     ): ByteArray {
         val wait = Transfer.recovery
@@ -195,7 +197,11 @@ class Instrument(private val ctx: Context) {
         val expected = firmware.identity.toString()
         val productMatches: (FirmwareIdentity) -> Boolean = { it.matchesProduct(expected) }
         check(usb.deviceList.values.size == 1) { "Connect only the FM-1 while installing this package." }
-        Transfer.stage(if (plan.needsMidi) TransferStep.MIDI else TransferStep.BANK)
+        Transfer.stage(when {
+            plan.needsMidi -> TransferStep.MIDI
+            soundPack != null || loomBank != null || vnlBank != null -> TransferStep.BANK
+            else -> TransferStep.PRESETS
+        })
         report("restarting the FM-1 to finish installing")
         first.restart()
         (first as? AutoCloseable)?.close()
@@ -251,6 +257,19 @@ class Instrument(private val ctx: Context) {
             } else {
                 Transfer.completedLabel(TransferStep.BANK, "sample bank already installed")
             }
+        }
+        if (shrubPresets != null) {
+            Transfer.stage(TransferStep.PRESETS)
+            val (bank, version) = shrubPresets
+            val count = midi.open(port).use { link ->
+                bank.install(link, version, checkConnection = {
+                    check(single()?.endpoint == port.endpoint && usb.deviceList.values.size == 1) {
+                        "The FM-1 USB MIDI connection changed while loading presets."
+                    }
+                }, report = report)
+            }
+            if (count == 0) Transfer.completedLabel(TransferStep.PRESETS, "existing presets kept")
+            presetsLoaded(count)
         }
         Transfer.stage(TransferStep.VERIFY)
         // Re-enter download mode so the saved record contains the actual installed flash.
@@ -523,7 +542,7 @@ class RecoveryUnit(connection: UsbBootConnection, val imageHash: String) : java.
     override fun close() { idle.getAndSet(null)?.close() }
 }
 
-internal const val STARTING_WRITE = "backup verified; starting device write"
+internal const val STARTING_WRITE = "starting device write…"
 internal const val PACKAGE_MIDI_RECONNECT_MS = 5 * 60_000L
 internal const val FLASH_VERIFIED = "saving the verified record"
 
@@ -572,6 +591,7 @@ object Transfer {
         milestone = next
     }
     @Volatile var result: String? = null
+    @Volatile internal var shrubPresetsInstalled = false
     @Volatile internal var action = TransferAction.SWITCH
         private set
 
@@ -584,6 +604,7 @@ object Transfer {
         running = true
         milestone = null
         result = null
+        shrubPresetsInstalled = false
         message = "preparing"
         val app = ctx.applicationContext
         try {
@@ -664,6 +685,16 @@ fun switchRecord(
     val packageInstall = pkg?.let {
         PackageInstall(FirmwarePackage.inspect(it))
     }
+    val shrubPresets = target.release?.takeIf { it.isShrub && !target.update }?.let { release ->
+        val install = requireNotNull(packageInstall)
+        check(install.firmware.parts.any { it.type == 102 && it.name == "crcs.bin" } &&
+            install.resources.any { it.start == 0xea000 }) {
+            "This installer does not match the SHRUB preset installation format."
+        }
+        report("checking the FjordLead 1 bank")
+        Catalog(shelf).prepareShrubBank(release) to release.versionKey
+    }
+    var shrubPresetsLoaded = 0
     val soundPack = packageInstall?.let { Catalog(shelf).prepareSoundPack(requireNotNull(target.release), it.firmware) }
     val loomBank = packageInstall?.let {
         if (LoomRelease.parse(it.firmware.identity) != null) report("checking the LOOM-8 factory sample bank")
@@ -674,9 +705,13 @@ fun switchRecord(
     }
     var loomUpload = loomBank
     val loomResource = packageInstall?.let { Catalog(shelf).prepareLoomResource(it) }
+    if (soundPack != null || loomBank != null || vnlBank != null || shrubPresets != null) {
+        runCatching { Catalog(shelf).recordPreparedInstaller(requireNotNull(packageInstall).firmware) }
+    }
     if (packageInstall?.needsMidi == true) Transfer.addStep(TransferStep.VERIFY, TransferStep.MIDI)
     if (soundPack != null || loomBank != null || vnlBank != null)
         Transfer.addStep(TransferStep.VERIFY, TransferStep.BANK)
+    if (shrubPresets != null) Transfer.addStep(TransferStep.VERIFY, TransferStep.PRESETS)
     val saved = target.save?.let(shelf::readSave)
     val input = pkg ?: target.imported?.bytes ?: requireNotNull(saved)
     if (target.record == null)
@@ -721,16 +756,18 @@ fun switchRecord(
             stage = Transfer::stage,
             planBootloader = { Transfer.addStep(TransferStep.WRITE, TransferStep.BOOTLOADER) },
             finishPackage = packageInstall?.takeIf {
-                it.needsMidi || soundPack != null || loomBank != null || vnlBank != null
+                it.needsMidi || soundPack != null || loomBank != null || vnlBank != null || shrubPresets != null
             }?.let { install ->
                 { first, intended, info ->
                     instrument.completePackage(
-                        shelf, profile, install, intended, info, first, soundPack, loomUpload, loomResource, vnlBank, report,
+                        shelf, profile, install, intended, info, first, soundPack, loomUpload, loomResource, vnlBank,
+                        shrubPresets, { shrubPresetsLoaded = it }, report,
                     )
                 }
             },
             report = report,
         )
+        Transfer.shrubPresetsInstalled = shrubPresetsLoaded > 0
     } finally {
         activeFlash?.close()
     }

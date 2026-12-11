@@ -34,6 +34,38 @@ class PackageInstallTest {
     }
 
     @Test
+    fun shrubWritesItsDeclaredSoundsRegionAndRestoresAsARecord() {
+        val directory = System.getenv("JUKEBOX_SHRUB_FIXTURES")
+        val stockDir = System.getenv("JUKEBOX_FIXTURES")
+        assumeNotNull(directory, stockDir)
+        val raw = File(directory, "official.fwsc").readBytes()
+        val pkg = FirmwarePackage.inspect(raw)
+        val install = PackageInstall(pkg)
+        assertFalse(install.needsMidi)
+        val resource = install.resources.single()
+        assertEquals(0xea000, resource.start)
+        assertEquals(0xfc000, resource.end)
+        val stock = FirmwarePackage.inspect(File(stockDir, "stock.fwsc").readBytes())
+        val before = ByteArray(FlashLayout.SIZE) { 0xff.toByte() }.also {
+            stock.flashImage.copyInto(it)
+            it[FlashLayout.FACTORY] = 42
+        }
+        for (chip in listOf(0x856014L, 0xb36014L)) {
+            val info = DeviceDiagnostics(chip, 0x980f, FlashLayout.SIZE, "0011223344556677")
+            val plan = FlashWritePlan.create(FlashOperation.FRESH, before, info, raw, pkg.sha256)
+            val target = plan.targetImage()
+            assertArrayEquals(resource.bytes, target.copyOfRange(resource.start, resource.end))
+            assertArrayEquals(before.copyOf(FlashLayout.BOOT_END), target.copyOf(FlashLayout.BOOT_END))
+            assertArrayEquals(before.copyOfRange(FlashLayout.FACTORY, before.size),
+                target.copyOfRange(FlashLayout.FACTORY, target.size))
+            assertArrayEquals(target, FlashWritePlan.create(FlashOperation.RESTORE, before, info, target,
+                FirmwarePackage.sha256(target), info).targetImage())
+        }
+        val damaged = raw.copyOf().also { it[0xa8c00 + 20] = (it[0xa8c00 + 20].toInt() xor 1).toByte() }
+        assertThrows(IllegalArgumentException::class.java) { PackageInstall(FirmwarePackage.inspect(damaged)) }
+    }
+
+    @Test
     fun jiantRequiresBothExtraPartsInTheVerification() {
         val install = PackageInstall(FirmwarePackage.inspect(fixture("jiant-V10.8.82.fwsc")))
         assertTrue(install.needsMidi)

@@ -80,7 +80,7 @@ private constructor(
                 // Auxiliary vendor entries may be encrypted and carry a plaintext CRC.
                 // The flash image and OTA loader have CRCs over their stored bytes; SHA-256 covers
                 // the whole package.
-                if (type == 0 || type == 100) {
+                if (type == 0 || type == 100 || type == 102 && name == "crcs.bin") {
                     require(
                         crc16(logical, offset.toInt(), (offset + size).toInt()) ==
                             Protocol.uint(entry, 4, 2).toInt()

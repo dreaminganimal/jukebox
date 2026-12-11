@@ -42,10 +42,13 @@ internal fun readFirmwareTags(row: JSONObject) = firmwareTags(row.opt("categorie
 
 /** A display cache scoped to a library. An install still validates the selected package. */
 internal class CatalogSnapshot(private val shelf: Shelf) {
+    private companion object { val lock = Any() }
     private val file = AtomicFile(File(shelf.ctx.filesDir,
         "catalog-grouped-${platformSha256(shelf.root.uri.toString().encodeToByteArray())}.json"))
 
-    fun read(): List<Release>? = runCatching {
+    fun read(): List<Release>? = synchronized(lock) { readRows() }
+
+    private fun readRows(): List<Release>? = runCatching {
         val items = JSONArray(file.readFully().decodeToString())
         List(items.length()) { index ->
             val row = items.getJSONObject(index)
@@ -59,7 +62,19 @@ internal class CatalogSnapshot(private val shelf: Shelf) {
         }
     }.getOrNull()
 
-    fun save(releases: List<Release>) {
+    fun update(transform: (List<Release>) -> List<Release>) = synchronized(lock) {
+        transform(readRows().orEmpty()).also(::writeRows)
+    }
+
+    fun putInstaller(release: Release) = update { rows ->
+        val known = rows.firstOrNull { it.hash == release.hash }
+        rows.filterNot { it.hash == release.hash } + if (known == null) release
+            else known.copy(local = release.local, offlineReady = release.offlineReady)
+    }
+
+    fun save(releases: List<Release>) = synchronized(lock) { writeRows(releases) }
+
+    private fun writeRows(releases: List<Release>) {
         val items = JSONArray()
         for (release in releases) items.put(JSONObject()
             .put("name", release.name).put("version", release.version).put("hash", release.hash)

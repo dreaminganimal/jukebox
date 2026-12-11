@@ -9,6 +9,10 @@ import android.net.Uri
 import android.os.*
 import android.provider.DocumentsContract
 import android.text.Editable
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.method.LinkMovementMethod
+import android.text.style.URLSpan
 import android.text.TextWatcher
 import android.view.*
 import android.widget.*
@@ -19,6 +23,13 @@ import java.util.concurrent.Executors
 class Jukebox : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private val catalogReader = Executors.newSingleThreadExecutor()
+    private var catalogRoot: Uri? = null
+    private var catalogRows: List<Release>? = null
+    private var catalogStatus = ""
+    private var catalogLoading = false
+    private var catalogRequest = 0
+    private var onCatalogUpdated: (() -> Unit)? = null
+    private val catalogHistory = mutableMapOf<String, Pair<List<Release>, Int?>>()
     private val reader = Executors.newSingleThreadExecutor()
     private val recordSelectionReader = Executors.newSingleThreadExecutor()
     private val prefs by lazy { getSharedPreferences("jukebox", 0) }
@@ -93,6 +104,7 @@ class Jukebox : Activity() {
         libraryPickerOpen = state?.getBoolean("libraryPickerOpen") == true
         waiting(keepCabinet = Transfer.running || Transfer.result != null)
         prefs.getString("root", null)?.let { root ->
+            refreshCatalog(Uri.parse(root))
             if (art.hasLegacyChoices()) {
                 reader.execute {
                     runCatching { art.migrate(Shelf(applicationContext, Uri.parse(root))) }
@@ -151,6 +163,7 @@ class Jukebox : Activity() {
         shownProgress = null
         waitingLibraryButton = null
         refreshRecordRows = null
+        onCatalogUpdated = null
         val root =
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -323,6 +336,15 @@ class Jukebox : Activity() {
 
     private fun action(label: String, run: () -> Unit) {
         body.addView(button(label, run))
+    }
+
+    private fun showShrubPresetNotice() {
+        val url = "https://shrub.audio/editor/"
+        val message = SpannableString("FjordLead 1 presets installed. Visit $url for additional presets.")
+        val start = message.indexOf(url)
+        message.setSpan(URLSpan(url), start, start + url.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val dialog = AlertDialog.Builder(this).setMessage(message).setPositiveButton("ok", null).show()
+        dialog.findViewById<TextView>(android.R.id.message)?.movementMethod = LinkMovementMethod.getInstance()
     }
 
     private fun notice(message: String) {
@@ -524,6 +546,17 @@ class Jukebox : Activity() {
         }
         Transfer.result?.let { result ->
             Transfer.result = null
+            shelf?.takeIf { it.root.uri == catalogRoot }?.let { store ->
+                catalogReader.execute {
+                    val rows = CatalogSnapshot(store).read()
+                    runOnUiThread {
+                        if (!isDestroyed && catalogRoot == store.root.uri && rows != null) {
+                            catalogRows = rows
+                            onCatalogUpdated?.invoke()
+                        }
+                    }
+                }
+            }
             val milestone = Transfer.milestone
             bootloaderReconnect = (milestone as? TransferMilestone.BootloaderOnlyVerified)
                 ?.attachmentId?.let(::BootloaderReconnect)
@@ -547,6 +580,10 @@ class Jukebox : Activity() {
             }
             waiting(keepCabinet = true)
             if (result != Transfer.action.completion) notice(result)
+            else if (Transfer.shrubPresetsInstalled) {
+                Transfer.shrubPresetsInstalled = false
+                showShrubPresetNotice()
+            }
             return
         }
         if (needsLibrary) {
@@ -801,6 +838,7 @@ class Jukebox : Activity() {
             prefs.edit().putString("root", uri.toString()).remove("libraryGuide").commit()
             returningProfile = null
             shelf = next
+            refreshCatalog(uri)
             profile = null
             recordSession = null
             if (recoveryUnit != null) deviceList()
@@ -1321,6 +1359,56 @@ class Jukebox : Activity() {
 
     private fun isFavorite(release: Release) = firmwareFavorites.getBoolean(release.projectKey, false)
 
+    private fun refreshCatalog(uri: Uri, force: Boolean = false) {
+        val root = if (DocumentsContract.isTreeUri(uri))
+            DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri)) else uri
+        if (root == catalogRoot && (!force || catalogLoading)) return
+        if (root != catalogRoot) {
+            catalogRoot = root
+            catalogRows = null
+            catalogStatus = ""
+        }
+        catalogHistory.clear()
+        catalogLoading = true
+        val request = ++catalogRequest
+        onCatalogUpdated?.invoke()
+        catalogReader.execute {
+            val result = runCatching {
+                val store = Shelf(applicationContext, root)
+                val catalog = Catalog(store)
+                val snapshot = CatalogSnapshot(store)
+                val before = snapshot.read()
+                val saved = before ?: (catalog.cachedHub().orEmpty() + listOfNotNull(catalog.cachedShrub()))
+                if (saved.isNotEmpty()) runOnUiThread {
+                    if (!isDestroyed && catalogRequest == request && catalogRows == null) {
+                        catalogRows = saved
+                        onCatalogUpdated?.invoke()
+                    }
+                }
+                val fresh = catalog.list(null, refresh = force)
+                val oldByHash = before.orEmpty().associateBy { it.hash }
+                val freshByHash = fresh.associateBy { it.hash }
+                val updated = snapshot.update { current ->
+                    val concurrent = current.filter { it.local != null && oldByHash[it.hash] != it }
+                    val replacements = concurrent.associateBy { it.hash }
+                    fresh.map { row ->
+                        replacements[row.hash]?.let { row.copy(local = it.local, offlineReady = it.offlineReady) } ?: row
+                    } + concurrent.filter { it.hash !in freshByHash }
+                }
+                updated to catalog.status.trim()
+            }
+            runOnUiThread {
+                if (isDestroyed || catalogRequest != request) return@runOnUiThread
+                catalogLoading = false
+                result.onSuccess { (rows, status) ->
+                    catalogRows = rows
+                    catalogStatus = status
+                }.onFailure { catalogStatus = it.message ?: "Catalog unavailable." }
+                onCatalogUpdated?.invoke()
+            }
+        }
+    }
+
     private fun visibleReleases(all: List<Release>, update: Record?, libraryOnly: Boolean, store: Shelf, p: Profile?): List<Release> {
         val family = update?.let {
             val id = p?.let(store::boundUid)
@@ -1392,14 +1480,11 @@ class Jukebox : Activity() {
         body.addView(status)
         val host = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         body.addView(host)
-        val token = epoch
-        var loading = false
-        var refreshQueued = false
         var displayed: Map<String, List<Release>>? = null
 
         fun render() {
             val all = state.list
-            status.text = if (all == null && loading) "Reading firmware library…" else state.status
+            status.text = if (all == null && catalogLoading) "Reading firmware library…" else state.status
             status.visibility = if (status.text.isBlank()) View.GONE else View.VISIBLE
             val groups = all.orEmpty().groupBy { it.groupKey }.values
                 .map { it.sortedWith(newestFirmwareFirst) }
@@ -1438,45 +1523,13 @@ class Jukebox : Activity() {
             if (previousScroll > 0) host.post { scroll.scrollTo(0, previousScroll) }
         }
 
-        fun refresh(force: Boolean) {
-            if (loading) {
-                refreshQueued = refreshQueued || force
-                return
+        onCatalogUpdated = {
+            if (catalogRoot == store.root.uri) {
+                state.libraryList = catalogRows
+                state.list = catalogRows?.let { visibleReleases(it, update, libraryOnly, store, p) }
+                state.status = catalogStatus
             }
-            loading = true
             render()
-            catalogReader.execute {
-                val result = runCatching {
-                    val snapshot = CatalogSnapshot(store)
-                    val catalog = Catalog(store)
-                    if (!force) (snapshot.read() ?: catalog.cachedHub())?.let { cached ->
-                        runOnUiThread {
-                            if (!isDestroyed && epoch == token && state.list == null) {
-                                state.libraryList = cached
-                                state.list = visibleReleases(cached, update, libraryOnly, store, p)
-                                render()
-                            }
-                        }
-                    }
-                    val fresh = catalog.list(null, refresh = force)
-                    runCatching { snapshot.save(fresh) }
-                    Triple(fresh, visibleReleases(fresh, update, libraryOnly, store, p), catalog.status.trim())
-                }
-                runOnUiThread {
-                    if (isDestroyed || epoch != token) return@runOnUiThread
-                    loading = false
-                    result.onSuccess { (all, rows, message) ->
-                        state.libraryList = all
-                        state.list = rows
-                        state.status = message
-                    }.onFailure { state.status = it.message ?: "Catalog unavailable." }
-                    render()
-                    if (refreshQueued) {
-                        refreshQueued = false
-                        refresh(true)
-                    }
-                }
-            }
         }
 
         val filter = button("filter") {}
@@ -1490,7 +1543,7 @@ class Jukebox : Activity() {
                 render()
             }
         }
-        toolbar.addView(button("refresh list") { refresh(true) }, LinearLayout.LayoutParams(0, -2, 1f))
+        toolbar.addView(button("refresh list") { refreshCatalog(store.root.uri, force = true) }, LinearLayout.LayoutParams(0, -2, 1f))
         toolbar.addView(filter, LinearLayout.LayoutParams(0, -2, 1f))
         labelFilter()
         search.addTextChangedListener(object : TextWatcher {
@@ -1501,8 +1554,7 @@ class Jukebox : Activity() {
                 render()
             }
         })
-        render()
-        refresh(false)
+        onCatalogUpdated?.invoke()
     }
 
     private fun pickFile() {
@@ -1545,27 +1597,12 @@ class Jukebox : Activity() {
 
     private fun chooseRelease(v: Release, update: Record?) {
         check(v.chip != "old" || profile?.chip == "old") { "This firmware requires an old-chip FM-1." }
-        fun choose() {
-            if (update != null) start(Target(record = update, release = v, update = true))
-            else {
-                newRecordName(v.name, v.version) { n ->
-                    start(Target(release = v, newName = n))
-                }
-            }
-        }
         when {
-            !v.canInstall ->
-                notice(
-                    "Get this build from its maker and place its .fwsc in the firmware folder."
-                )
-            v.chip !in listOf("old", "new", "any") ->
-                AlertDialog.Builder(this)
-                    .setTitle("Chip support unknown")
-                    .setMessage("Use this package on your ${profile!!.chip}-chip FM-1?")
-                    .setNegativeButton("cancel", null)
-                    .setPositiveButton("use package") { _, _ -> guarded(::choose) }
-                    .show()
-            else -> choose()
+            !v.canInstall -> notice("Get this build from its maker and place its .fwsc in the firmware folder.")
+            update != null -> start(Target(record = update, release = v, update = true))
+            else -> newRecordName(v.name, v.version) { name ->
+                start(Target(release = v, newName = name))
+            }
         }
     }
 
@@ -1627,8 +1664,45 @@ class Jukebox : Activity() {
         values.firstOrNull { it.website.isNotBlank() }?.website?.let { website ->
             action("visit website") { link(website) }
         }
-        val previous = if (releases.drop(1).any { it.offlineReady }) "previous versions · offline" else "previous versions"
-        action(previous) { previousVersions(name, values, update, state) }
+        val source = values.firstOrNull { it.url.startsWith("https://api.github.com/repos/") }
+        val previous = button("") { previousVersions(name, values, update, state) }
+        fun showPrevious() {
+            val older = (releases + source?.let { catalogHistory[it.hash]?.first }.orEmpty())
+                .filter { it.canInstall && it.isEarlierThan(selected) &&
+                    (state.libraryOnly || it.chip != "old" || profile?.chip == "old") }
+            previous.visibility = if (older.isEmpty()) View.GONE else View.VISIBLE
+            previous.text = if (older.any { it.offlineReady }) "previous versions · offline" else "previous versions"
+        }
+        showPrevious()
+        body.addView(previous)
+        val store = shelf
+        if (source != null && store != null && previous.visibility == View.GONE && source.hash !in catalogHistory) {
+            val token = epoch
+            val local = (state.libraryList.orEmpty() + values).distinctBy { it.hash }
+            val oldChip = profile?.chip == "old"
+            catalogReader.execute {
+                val result = runCatching {
+                    val cat = Catalog(store)
+                    var page = 1
+                    val found = mutableListOf<Release>()
+                    var more: Boolean
+                    do {
+                        val (rows, next) = cat.earlier(source, page++)
+                        found += cat.associateHistorical(rows, local)
+                        more = next
+                    } while (more && found.none {
+                        it.canInstall && it.isEarlierThan(selected) && (state.libraryOnly || it.chip != "old" || oldChip)
+                    })
+                    found.toList() to page.takeIf { more }
+                }
+                runOnUiThread {
+                    if (!isDestroyed && catalogRoot == store.root.uri) result.onSuccess {
+                        catalogHistory[source.hash] = it
+                        if (epoch == token) showPrevious()
+                    }
+                }
+            }
+        }
         if (offlineInstallers(values, state).isNotEmpty()) {
             action("delete offline") { chooseOfflineInstaller(name, values, update, state) }
         }
@@ -1649,7 +1723,7 @@ class Jukebox : Activity() {
         fun renderVersions() {
             list.removeAllViews()
             val earlier = available.values.toList().displayVersions().filter {
-                it.hash != latest.hash && (it.versionKey.isEmpty() || it.versionKey != latest.versionKey)
+                it.canInstall && it.isEarlierThan(latest)
             }
             for (v in earlier) {
                 val label = v.offlineVersionLabel()
@@ -1666,10 +1740,27 @@ class Jukebox : Activity() {
         val token = epoch
         val cat = Catalog(requireNotNull(shelf))
         val local = (state.libraryList.orEmpty() + values).distinctBy { it.hash }
+        fun addHistory(found: List<Release>) {
+            val compatible = found.filter { state.libraryOnly || it.chip != "old" || profile?.chip == "old" }
+            for (release in compatible) available[release.hash] = release
+            val identified = compatible.filter { it.local != null }.associateBy { it.hash }
+            state.list = state.list?.map { identified[it.hash] ?: it }
+            state.libraryList = state.libraryList?.map { identified[it.hash] ?: it }
+            catalogRows = catalogRows?.map { identified[it.hash] ?: it }
+            renderVersions()
+        }
+        fun showMore(number: Int, load: (Int) -> Unit) {
+            lateinit var next: Button
+            next = button("more versions") {
+                body.removeView(next)
+                load(number)
+            }
+            body.addView(next)
+        }
         fun load(number: Int) {
             val loading = text("Checking previous versions…", 14, grey)
             body.addView(loading)
-            reader.execute {
+            catalogReader.execute {
                 val result = runCatching {
                     val (found, more) = cat.earlier(source, number)
                     cat.associateHistorical(found, local) to more
@@ -1678,22 +1769,12 @@ class Jukebox : Activity() {
                     if (isDestroyed || epoch != token) return@runOnUiThread
                     body.removeView(loading)
                     result.onSuccess { (found, more) ->
-                        val compatible = found.filter { state.libraryOnly || it.chip != "old" || profile?.chip == "old" }
-                        for (release in compatible) available[release.hash] = release
-                        val identified = compatible.filter { it.local != null }.associateBy { it.hash }
-                        state.list = state.list?.map { identified[it.hash] ?: it }
-                        state.libraryList = state.libraryList?.map { identified[it.hash] ?: it }
-                        renderVersions()
+                        val prior = catalogHistory[source.hash]?.first.orEmpty()
+                        catalogHistory[source.hash] = (prior + found).distinctBy { it.hash } to (number + 1).takeIf { more }
+                        addHistory(found)
                         if (!more && list.childCount == 0)
                             body.addView(text("No previous versions available.", 16, grey))
-                        if (more) {
-                            lateinit var next: Button
-                            next = button("more versions") {
-                                body.removeView(next)
-                                load(number + 1)
-                            }
-                            body.addView(next)
-                        }
+                        if (more) showMore(number + 1, ::load)
                     }.onFailure {
                         body.addView(text("Couldn’t load online versions.", 16, grey))
                         val retry = button("retry") { previousVersions(name, values, update, state) }
@@ -1702,7 +1783,11 @@ class Jukebox : Activity() {
                 }
             }
         }
-        load(1)
+        val saved = catalogHistory[source.hash]
+        if (saved == null) load(1) else {
+            addHistory(saved.first)
+            saved.second?.let { showMore(it, ::load) }
+        }
     }
 
     private fun offlineInstallers(values: List<Release>, state: CatalogViewState): List<Release> {
@@ -1745,11 +1830,15 @@ class Jukebox : Activity() {
             val cat = Catalog(store)
             val snapshot = CatalogSnapshot(store)
             val outcome = runCatching { cat.deleteOffline(copies) }
-            val published = (cat.cachedHub().orEmpty() + snapshot.read().orEmpty() + known)
+            val removed = copies.map { it.hash }.toSet()
+            val published = (cat.cachedHub().orEmpty() + listOfNotNull(cat.cachedShrub()) + snapshot.read().orEmpty() + known)
                 .filter { it.url.isNotBlank() || it.hubUrl.isNotBlank() }
                 .distinctBy { it.hash }.map { it.copy(local = null, offlineReady = false) }
-            val fresh = cat.withLocalInstallers(published)
-            runCatching { snapshot.save(fresh) }
+            val recovered = if (outcome.isFailure) cat.withLocalInstallers(published) else null
+            val fresh = snapshot.update { current ->
+                recovered ?:
+                    (current.ifEmpty { known }).filterNot { it.hash in removed } + published.filter { it.hash in removed }
+            }
             Triple(fresh, visibleReleases(fresh, update, state.libraryOnly, store, p), outcome.exceptionOrNull())
         }, statusText = null, failed = {
             state.list = null
@@ -1757,6 +1846,7 @@ class Jukebox : Activity() {
             catalog(update, state)
             notice(it.message ?: "Could not refresh the firmware library.")
         }) { (fresh, rows, failure) ->
+            if (catalogRoot == store.root.uri) catalogRows = fresh
             state.libraryList = fresh
             state.list = rows
             val remaining = rows.filter { it.groupKey == key }.sortedWith(newestFirmwareFirst)

@@ -8,6 +8,7 @@ internal enum class TransferStep(val upcoming: String, val complete: String) {
     WRITE("install firmware", "firmware written"),
     MIDI("install MIDI components", "MIDI components installed"),
     BANK("check sample bank", "sample bank checked"),
+    PRESETS("install FjordLead 1 presets", "FjordLead 1 presets verified"),
     VERIFY("verify installation", "installation verified"),
     RECONNECT("reconnect FM-1", "FM-1 reconnected"),
 }

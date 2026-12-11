@@ -132,6 +132,49 @@ class LibraryTest {
     }
 
     @Test
+    fun shrubCatalogPinsTheOfficialDownloadAndGroupsOlderSavedCopies() {
+        val dir = System.getenv("JUKEBOX_SHRUB_FIXTURES")
+        org.junit.Assume.assumeNotNull(dir)
+        val store = library()
+        val raw = File(dir, "official.fwsc").readBytes()
+        val build = File(dir, "build.json").readBytes()
+        val catalog = Catalog(store)
+        var packageRequests = 0
+        val fetch: (String, Int, Boolean) -> ByteArray = { url, _, binary ->
+            when (url) {
+                "https://shrub.audio/editor/build.json" -> { assertFalse(binary); build }
+                "https://shrub.audio/editor/firmware/SHRUB.fwsc" -> { assertTrue(binary); packageRequests++; raw }
+                else -> error("Unexpected URL $url")
+            }
+        }
+        val official = catalog.refreshShrub(false, fetch)
+        assertEquals("SHRUB 2.07", official.title)
+        assertEquals(setOf("synth", "groove"), official.categories)
+        assertEquals(FirmwarePackage.sha256(raw), official.hash)
+        assertEquals(official, Catalog(store).refreshShrub(false, fetch))
+        assertEquals(1, packageRequests)
+        val former = official.copy(version = "2.06", url = "")
+        store.put(store.firmware, "SHRUB-V2.06.fwsc", raw)
+        val versions = catalog.withLocalInstallers(listOf(official.copy(hash = "different-current-build")))
+            .filter { it.groupKey == official.groupKey }.displayVersions()
+        assertEquals(listOf("2.07", "V2.06"), versions.map(Release::offlineVersionLabel))
+        assertTrue(former.isEarlierThan(official.copy(hash = "different-current-build")))
+        assertThrows(IllegalStateException::class.java) { catalog.prepare(official) { raw.copyOf(raw.size - 1) } }
+        assertArrayEquals(raw, catalog.prepare(official) { raw })
+        val archive = requireNotNull(store.firmware.findFile("SHRUB-2.07"))
+        assertNotNull(archive.findFile("SHRUB 2.07.fwsc"))
+        val bank = System.getenv("JUKEBOX_SHRUB_BANK_FIXTURE")?.let { File(it).readBytes() } ?: return
+        catalog.prepareShrubBank(official) { url ->
+            assertEquals("https://shrub.audio/editor/banks/fjordlead-1.shrubbank", url)
+            bank
+        }
+        assertArrayEquals(bank, store.bytes(requireNotNull(archive.findFile(ShrubPresetBank.FILE))))
+        catalog.prepareShrubBank(official) { error("The cached bank should be reused") }
+        catalog.recordPreparedInstaller(FirmwarePackage.inspect(raw))
+        assertTrue(CatalogSnapshot(store).read().orEmpty().any { it.hash == official.hash && it.offlineReady })
+    }
+
+    @Test
     fun libraryJoinsOlderOfflinePackagesByFilenameAndRemembersExactHistoricalLabels() {
         val fixtures = System.getenv("JUKEBOX_LIBRARY_FIXTURES")
         org.junit.Assume.assumeNotNull(fixtures)
@@ -1024,6 +1067,7 @@ class LibraryTest {
         val activity = controller.get()
         val latest = Release("After Images", "3.10", "current", "FM-1_123", "new",
             repo = "example/after-images", author = "Example Maker", website = "https://example.com/after-images",
+            hubUrl = "https://example.com/after-images.fwsc",
             categories = setOf("groove", "synth"), description = "A description from the saved catalog.")
         val old = latest.copy(version = "3.9", hash = "older")
         val state = Jukebox::class.java.declaredClasses.single { it.simpleName == "CatalogViewState" }
@@ -1067,6 +1111,8 @@ class LibraryTest {
         assertNotNull(star("Add After Images to favorites"))
         actions().last().performClick()
         assertTrue(actions().isEmpty())
+        versions.invoke(activity, latest.name, listOf(latest), null, view.newInstance(true))
+        assertTrue(actions().none { it.visibility == android.view.View.VISIBLE && it.text.toString().startsWith("previous versions") })
         controller.pause().stop().destroy()
     }
 

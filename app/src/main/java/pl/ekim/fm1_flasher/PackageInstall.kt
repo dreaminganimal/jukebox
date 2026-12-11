@@ -16,10 +16,12 @@ internal class PackageInstall(val firmware: FirmwarePackage, externalResource: F
     init {
         val direct = listOfNotNull(externalResource).toMutableList()
         val midi = mutableListOf<FirmwarePackage.Part>()
+        val sectorTables = mutableListOf<FirmwarePackage.Part>()
         for (part in firmware.parts) {
             val format = part.magic
             when {
                 part.address == 0L && part.name in vendorMetadata[part.type].orEmpty() -> Unit
+                part.type == 102 && part.name == "crcs.bin" && part.address == 0L -> sectorTables += part
                 part.type == 101 && (format == "MRS1" || format == "RES1" && part.address != 0L) ->
                     direct += resource(part)
                 else -> {
@@ -37,6 +39,16 @@ internal class PackageInstall(val firmware: FirmwarePackage, externalResource: F
             }
         }
         require(direct.size <= 1) { "The firmware package has duplicate direct resources." }
+        if (sectorTables.isNotEmpty()) {
+            // The updater can use these checksums to skip unchanged sectors. A direct write
+            // compares the actual bytes and verifies its readback, so the table stays off flash.
+            val appSize = firmware.flashImage.size - FlashLayout.BOOT_END
+            val resourceSize = direct.sumOf { it.bytes.size }
+            require(sectorTables.size == 1 && appSize > 0 && appSize % FlashLayout.SECTOR == 0 &&
+                sectorTables.single().bytes.size == (appSize + resourceSize) / FlashLayout.SECTOR * 4) {
+                "The package has an invalid sector checksum table."
+            }
+        }
         if (midi.isNotEmpty()) {
             require(isFeluccaUpdater(firmware.updater)) {
                 "The package needs an unsupported MIDI updater for ${midi.joinToString { it.name }}."
@@ -75,12 +87,12 @@ internal class PackageInstall(val firmware: FirmwarePackage, externalResource: F
             else -> error("This firmware’s resource format or destination is unsupported.")
         }
         val length = resourceLength(bytes, 0)
-        require(length != null && address % FlashLayout.SECTOR == 0L &&
-            address >= maxOf(0x97000, firmware.flashImage.size) && address < 0xe0000) {
-            "The embedded resource header, checksum or destination is invalid."
+        require(length != null) { "The embedded resource header or checksum is invalid." }
+        require(address % FlashLayout.SECTOR == 0L && address >= firmware.flashImage.size) {
+            "The embedded resource overlaps the firmware or is not sector-aligned."
         }
         val end = (length + FlashLayout.SECTOR - 1) / FlashLayout.SECTOR * FlashLayout.SECTOR
-        require(address + end <= 0xe0000) { "Embedded resources extend beyond their flash area." }
+        require(address + end <= FlashLayout.FACTORY) { "Embedded resources extend into protected factory flash." }
         return FlashResource(address.toInt(), ByteArray(end) { i -> if (i < length) bytes[i] else 0xff.toByte() })
     }
 
@@ -88,12 +100,12 @@ internal class PackageInstall(val firmware: FirmwarePackage, externalResource: F
         if (resources.isEmpty()) return emptyList()
         val layout = FlashLayout.analyze(target, key)
         return resources.map { resource ->
-            // The stock-style app table reserves a wide VM region for vendor storage.
-            // These formats explicitly place resources inside that region on supported packages.
             require(layout.regions.any {
-                it.name in setOf("tools_region_unknown", "tools_region_settings") && resource.fits(it)
+                resource.fits(it) && (it.name == "tools_region_sounds" ||
+                    it.name in setOf("tools_region_unknown", "tools_region_settings") &&
+                    resource.start >= 0x97000 && resource.end <= 0xe0000)
             }) {
-                "Embedded resources overlap a reserved flash area."
+                "The embedded resource destination is outside a supported data region."
             }
             if (update) {
                 val occupied = resourceLength(before, resource.start)

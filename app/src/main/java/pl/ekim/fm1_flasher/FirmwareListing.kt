@@ -58,5 +58,8 @@ internal val newestFirmwareFirst = Comparator<Release> { a, b -> compareVersions
 internal fun List<Release>.displayVersions(): List<Release> = sortedWith(newestFirmwareFirst)
     .distinctBy { it.versionKey.ifBlank { it.hash } }
 
+internal fun Release.isEarlierThan(current: Release) =
+    hash != current.hash && compareVersions(versionKey, current.versionKey) < 0
+
 internal fun Release.offlineVersionLabel() =
     version.ifBlank { "version unknown" } + if (offlineReady) " · offline" else ""

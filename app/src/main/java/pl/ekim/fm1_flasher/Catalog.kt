@@ -27,6 +27,8 @@ data class Release(
 ) {
     val projectKey get() = "${repo.lowercase(java.util.Locale.ROOT)}|${name.lowercase(java.util.Locale.ROOT)}"
 
+    internal val isShrub get() = name.equals("SHRUB", ignoreCase = true)
+
     val canInstall get() = local != null || url.isNotBlank() || hubUrl.isNotBlank()
 
     val title
@@ -34,6 +36,11 @@ data class Release(
 }
 
 class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)? = null) {
+    private companion object {
+        const val SHRUB_BUILD = "https://shrub.audio/editor/build.json"
+        const val SHRUB_PACKAGE = "https://shrub.audio/editor/firmware/SHRUB.fwsc"
+    }
+
     var needsRetry = false
         private set
     private val cache = AtomicFile(File(shelf.ctx.filesDir, "hub.json"))
@@ -45,10 +52,15 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
         val u = URL(address)
         require(
             u.protocol == "https" &&
-                u.host in setOf("api.github.com", "raw.githubusercontent.com", "thefirmwarehub.com", "github.com")
+                (u.host in setOf("api.github.com", "raw.githubusercontent.com", "thefirmwarehub.com", "github.com") ||
+                    address in setOf(SHRUB_BUILD, SHRUB_PACKAGE, ShrubPresetBank.URL))
         )
         val c = u.openConnection() as HttpURLConnection
         try {
+            if (u.host == "shrub.audio") {
+                c.instanceFollowRedirects = false
+                c.useCaches = false
+            }
             c.connectTimeout = 8000
             c.readTimeout = 16000
             c.setRequestProperty("User-Agent", "jukebox-fm1/${BuildConfig.VERSION_NAME}")
@@ -203,8 +215,43 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
     }
 
     fun list(chip: String?, refresh: Boolean = false): List<Release> {
-        return withLocalInstallers(online(refresh))
+        val hub = online(refresh)
+        val shrub = if (fetchHub != null) null else runCatching { refreshShrub(refresh) }.getOrElse {
+            cachedShrub()
+        }
+        return withLocalInstallers(hub + listOfNotNull(shrub))
             .filter { chip == null || it.chip != "old" || chip == "old" }
+    }
+
+    private fun shrubEntry(version: String, hash: String, product: String) = Release(
+        "SHRUB", version, hash, product, "unknown", url = SHRUB_PACKAGE, author = "Steve Duda / Xfer Records",
+        website = "https://shrub.audio/", categories = setOf("synth", "groove"),
+        description = "A Serum-inspired wavetable synth with a sequencer, drum synth, bassline, and browser editor.",
+    )
+
+    private val shrubPrefs get() = shelf.ctx.getSharedPreferences("shrub-catalog", 0)
+
+    internal fun cachedShrub(): Release? = runCatching {
+        val row = JSONObject(shrubPrefs.getString("release", null) ?: return null)
+        shrubEntry(row.getString("version"), row.getString("hash"), row.getString("product"))
+    }.getOrNull()
+
+    internal fun refreshShrub(force: Boolean, fetch: (String, Int, Boolean) -> ByteArray = ::download): Release {
+        fun build() = JSONObject(fetch(SHRUB_BUILD, 16 * 1024, false).decodeToString())
+        fun buildKey(row: JSONObject) = listOf(row.optString("firmware"), row.optString("commit"), row.optString("date"))
+        val current = build()
+        val version = current.getString("firmware")
+        require(version.matches(Regex("""\d+(\.\d+)+"""))) { "SHRUB advertised an invalid version." }
+        val key = buildKey(current)
+        if (!force && shrubPrefs.getString("build", null) == key.joinToString("|")) {
+            cachedShrub()?.let { return it }
+        }
+        val pkg = FirmwarePackage.inspect(fetch(SHRUB_PACKAGE, FirmwarePackage.MAX_SIZE, true))
+        require(buildKey(build()) == key) { "SHRUB changed while refreshing. Try refreshing the list again." }
+        PackageInstall(pkg)
+        val row = JSONObject().put("version", version).put("hash", pkg.sha256).put("product", pkg.identity.toString())
+        shrubPrefs.edit().putString("release", row.toString()).putString("build", key.joinToString("|")).apply()
+        return shrubEntry(version, pkg.sha256, pkg.identity.toString())
     }
 
     internal fun withLocalInstallers(catalog: List<Release>): List<Release> {
@@ -279,15 +326,16 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
             description = label.description.ifBlank { sameProject?.description.orEmpty() },
             product = pkg.product,
             local = file,
-            offlineReady = offlineReady(pkg, label.repo.ifBlank { sameProject?.repo.orEmpty() }),
-        )
+        ).let { it.copy(offlineReady = offlineReady(pkg, it)) }
     }
 
-    private fun offlineReady(pkg: LocalInstaller, repo: String): Boolean {
+    private fun offlineReady(pkg: LocalInstaller, release: Release): Boolean {
+        val repo = release.repo
         fun has(folder: String, vararg files: String): Boolean {
             val directory = shelf.firmware.findFile(folder) ?: return false
             return files.all { directory.findFile(it)?.isFile == true }
         }
+        if (release.isShrub) return has(shrubFolder(release), ShrubPresetBank.FILE)
         val vnl = runCatching { VnlReleases.version(pkg.hash, pkg.product, repo) }.getOrElse { return false }
         if (vnl != null) return has("VNL-1-$vnl", "vnl-1-$vnl-bank.bin")
         val loom = LoomRelease.parse(FirmwareIdentity("FM-1", pkg.product.substringAfter('_')))
@@ -361,8 +409,11 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
         val known = if (pkg.sha256 == FlashWritePlan.STOCK_V15)
             Release("M-VAVE stock", "015", pkg.sha256, pkg.identity.toString(), "any")
         else identityTitles[pkg.identity.toString()].orEmpty().lastOrNull { it.hash == pkg.sha256 }
-        val projects = (cachedHub().orEmpty() + identityTitles.values.flatten()).groupBy { firmwareNameKey(it.name) }
-        val release = describeLocal(file, LocalInstaller(pkg.sha256, pkg.identity.toString()), known, projects)
+        val shrub = cachedShrub()
+        val projects = (cachedHub().orEmpty() + listOfNotNull(shrub) + identityTitles.values.flatten())
+            .groupBy { firmwareNameKey(it.name) }
+        val release = describeLocal(file, LocalInstaller(pkg.sha256, pkg.identity.toString()),
+            known ?: shrub?.takeIf { it.hash == pkg.sha256 }, projects)
         require(release.chip != "old" || chip == "old") { "This firmware requires an old-chip FM-1." }
         return release.copy(local = file, pickedFile = true)
     }
@@ -427,6 +478,9 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
         folder.startsWith("LOOM-8-") -> file in setOf("factory.bin", "factory.json",
             "loom-${folder.removePrefix("LOOM-8-")}-res.bin")
         folder.startsWith("VNL-1-") -> file == "vnl-1-${folder.removePrefix("VNL-1-")}-bank.bin"
+        folder.startsWith("SHRUB-") -> file in setOf(
+            ShrubPresetBank.FILE, "general-midi.shrubbank", "mental-modulations.shrubbank", "juneau.shrubbank",
+        )
         folder.startsWith("M-PYRE-") -> file in setOf("soundpack.bin", "soundpack.json")
         else -> file.equals("soundpack.bin", true) || file.equals("factory.bin", true)
     }
@@ -434,11 +488,29 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
     private fun archiveFolder(release: Release, identity: FirmwareIdentity, vnl: String?): String? =
         LoomRelease.parse(identity)?.folder ?: when {
             vnl != null -> "VNL-1-$vnl"
+            release.isShrub -> shrubFolder(release)
             release.hash == "aa6ed19b0cc13b703cfefb5fb972cb8e4f881a93894eba2d72944447e7430728" -> "M-PYRE-1.0.3"
             identity.toString() == "FM-1_123" || release.repo.equals("HistoryOfSky/m-pyre", true) ->
                 safeName("M-PYRE-${release.version}")
             else -> null
         }
+
+    private fun shrubFolder(release: Release) = safeName("SHRUB-${release.versionKey}")
+
+    internal fun prepareShrubBank(
+        release: Release,
+        fetch: (String) -> ByteArray = { download(it, ShrubPresetBank.MAX_BYTES, true) },
+    ): ShrubPresetBank {
+        require(release.isShrub)
+        val folder = shelf.folder(shelf.firmware, shrubFolder(release))
+        folder.findFile(ShrubPresetBank.FILE)?.let {
+            return ShrubPresetBank(shelf.bytes(it, ShrubPresetBank.MAX_BYTES))
+        }
+        val data = fetch(ShrubPresetBank.URL)
+        val bank = ShrubPresetBank(data)
+        shelf.put(folder, ShrubPresetBank.FILE, data)
+        return bank
+    }
 
     private data class PublishedLoom(
         val version: String,
@@ -599,6 +671,9 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
     internal fun prepare(r: Release, fetch: (String) -> ByteArray): ByteArray {
         require(r.canInstall) { "No firmware package is available for this version." }
         fun verify(data: ByteArray) = data.also {
+            if (r.url == SHRUB_PACKAGE && FirmwarePackage.sha256(data) != r.hash) {
+                error("The SHRUB download changed. Tap refresh list and try again.")
+            }
             FirmwarePackage.parse(
                 data, r.hash, r.product.ifBlank { FirmwarePackage.productPrefix(data) },
             )
@@ -622,20 +697,33 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
         val pkg = FirmwarePackage.inspect(data)
         val loom = LoomRelease.parse(pkg.identity)
         val vnl = VnlReleases.version(pkg, r.repo)
-        if (r.local?.isFile != true || r.pickedFile || loom != null || vnl != null) {
+        var cached = r.local
+        if (r.local?.isFile != true || r.pickedFile || loom != null || vnl != null || r.isShrub) {
             val name = loom?.let { "loom-${it.label}" }
                 ?: safeName(if (r.pickedFile) r.local!!.name!!.substringBeforeLast('.') else r.title)
             val folder = archiveFolder(r, pkg.identity, vnl)?.let { shelf.folder(shelf.firmware, it) } ?: shelf.firmware
             val existing = folder.findFile("$name.fwsc")
-            if (existing == null || !shelf.bytes(existing).contentEquals(data)) {
+            cached = if (existing == null || !shelf.bytes(existing).contentEquals(data)) {
                 val file = if (existing == null) "$name.fwsc" else "$name-${r.hash}.fwsc"
                 val same = folder.findFile(file)
-                if (same == null) shelf.put(folder, file, data)
-                else check(shelf.bytes(same).contentEquals(data))
-            }
+                same?.also { check(shelf.bytes(it).contentEquals(data)) } ?: shelf.put(folder, file, data)
+            } else existing
         }
         rememberPackage(r)
+        runCatching {
+            val ready = offlineReady(LocalInstaller(pkg.sha256, pkg.identity.toString()), r)
+            CatalogSnapshot(shelf).putInstaller(r.copy(local = cached, pickedFile = false, offlineReady = ready))
+        }
         return data
+    }
+
+    internal fun recordPreparedInstaller(pkg: FirmwarePackage) {
+        CatalogSnapshot(shelf).update { releases ->
+            releases.map {
+                if (it.hash != pkg.sha256 || it.local == null) it
+                else it.copy(offlineReady = offlineReady(LocalInstaller(pkg.sha256, pkg.identity.toString()), it))
+            }
+        }
     }
 
     private fun rememberPackage(r: Release) {
