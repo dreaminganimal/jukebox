@@ -16,6 +16,7 @@ jukebox switches firmware on the M-VAVE FM-1 over USB. A **record** is a saved f
 - **Switch to another record.** Tap it, then **proceed** to load its latest backup. To restore an earlier state, use **⋯ → backup history**, pick a dated backup, and tap **proceed**.
 - **Choose where a backup goes.** If jukebox finds one matching record, it uses it. If several match, pick one or tap **+ new record**. If none match, name a new record for the backup. The original operation continues after the backup is saved.
 - **Duplicate a record.** Tap **⋯ → duplicate** and name the copy. This copies its saved backups and artwork. The firmware on your FM-1 stays as it is.
+- **Copy a record to another device.** Tap **⋯ → copy to device**, then select the destination profile by name and icon. Jukebox copies the artwork and full backup history. It adds a number if the name is already taken. To use the copy, connect the destination FM-1, select its profile, and load the record.
 - **Update the current firmware.** On the active record, tap **⋯ → update firmware**. Tap **update** for the newest version, or select an older version under **previous versions** to start. Jukebox requires a compatible storage layout and preserves the saved data area. The firmware determines how it reads that data. Your outgoing backup is still available if you want to go back.
 - **Import a file.** Tap **+ new record → from file**. Choose a `.fwsc` installer or a full 1 MiB `.bin` backup. You can import a backup from another FM-1 without its JSON sidecar. The selected device still gets backed up and checked before writing.
 
@@ -24,6 +25,7 @@ jukebox switches firmware on the M-VAVE FM-1 over USB. A **record** is a saved f
 - With the FM-1 unplugged, tap **firmware library** to browse. To install a version, connect your FM-1, select its profile, and open **+ new record**.
 - Use **search firmware** or **filter**. Pick one category and optionally turn on **offline** or **favorites**. Tap the star on a firmware page to favorite the whole project.
 - Tap **refresh list** to check for Hub updates and scan your firmware folder for installers you added yourself. Firmware descriptions and categories are available from the saved catalog offline.
+- **Download for offline use.** With the FM-1 unplugged, open **firmware library** and choose a firmware. Tap **download** for the version shown, or open **previous versions** and tap a button like **download 1.2.1**. Jukebox saves the installer and any required companion files in the firmware folder. The saved version is marked “offline”.
 - A library row marked “offline” has at least one version ready to install offline. Check the label beside the version or open **previous versions** to see which one.
 - To remove an installer, tap **delete offline**, choose the version, and tap **proceed**. This removes its local installer files and leaves records and backups intact.
 
@@ -49,7 +51,7 @@ jukebox switches firmware on the M-VAVE FM-1 over USB. A **record** is a saved f
 - Copy the entire library folder, normally `Downloads/jukebox`. On another phone or after reinstalling, grant access to that folder or select it in **settings → choose folder**. Choosing a different folder leaves your old library where it is.
 - `firmware/` holds installers and any companion files. `records/` holds a folder for each device, then a folder for each record. Keep the profile and record JSON files so jukebox can recover the device binding, record identity, and artwork.
 - Each timestamped `.bin` holds the full flash image. Keep it with its matching `.json`, which includes the checksum and device information used to verify the backup. Byte-identical consecutive backups in the same record keep the newest timestamp.
-- To move a record, copy its whole folder, including `record.json`. To restore its contents onto another physical FM-1, import its BIN through **+ new record → from file**.
+- To move a record between libraries, copy its whole folder, including `record.json`. Within one library, use **copy to device** to transfer a record between profiles. If you only have a BIN file, import it through **+ new record → from file**.
 
 ## Technical notes
 
