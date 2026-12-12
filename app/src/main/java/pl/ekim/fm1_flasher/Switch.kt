@@ -677,36 +677,18 @@ fun switchRecord(
     target: Target,
     report: (String) -> Unit,
 ) {
-    val pkg =
-        target.release?.let {
-            report("checking firmware")
-            Catalog(shelf).prepare(it)
-        }
-    val packageInstall = pkg?.let {
-        PackageInstall(FirmwarePackage.inspect(it))
-    }
-    val shrubPresets = target.release?.takeIf { it.isShrub && !target.update }?.let { release ->
-        val install = requireNotNull(packageInstall)
-        check(install.firmware.parts.any { it.type == 102 && it.name == "crcs.bin" } &&
-            install.resources.any { it.start == 0xea000 }) {
-            "This installer does not match the SHRUB preset installation format."
-        }
-        report("checking the FjordLead 1 bank")
-        Catalog(shelf).prepareShrubBank(release) to release.versionKey
-    }
+    val prepared = target.release?.let { Catalog(shelf).prepareInstall(it, target.update, report) }
+    val pkg = prepared?.bytes
+    val packageInstall = prepared?.install
+    val shrubPresets = prepared?.shrubPresets
     var shrubPresetsLoaded = 0
-    val soundPack = packageInstall?.let { Catalog(shelf).prepareSoundPack(requireNotNull(target.release), it.firmware) }
-    val loomBank = packageInstall?.let {
-        if (LoomRelease.parse(it.firmware.identity) != null) report("checking the LOOM-8 factory sample bank")
-        Catalog(shelf).prepareLoomBank(it.firmware)
-    }
-    val vnlBank = packageInstall?.let {
-        Catalog(shelf).prepareVnlBank(it.firmware, requireNotNull(target.release).repo)
-    }
+    val soundPack = prepared?.soundPack
+    val loomBank = prepared?.loomBank
+    val vnlBank = prepared?.vnlBank
+    val loomResource = prepared?.loomResource
     var loomUpload = loomBank
-    val loomResource = packageInstall?.let { Catalog(shelf).prepareLoomResource(it) }
-    if (soundPack != null || loomBank != null || vnlBank != null || shrubPresets != null) {
-        runCatching { Catalog(shelf).recordPreparedInstaller(requireNotNull(packageInstall).firmware) }
+    if (prepared != null && (soundPack != null || loomBank != null || vnlBank != null || shrubPresets != null)) {
+        runCatching { Catalog(shelf).recordPreparedInstaller(prepared.install.firmware) }
     }
     if (packageInstall?.needsMidi == true) Transfer.addStep(TransferStep.VERIFY, TransferStep.MIDI)
     if (soundPack != null || loomBank != null || vnlBank != null)
@@ -1172,6 +1154,9 @@ internal fun switchConnected(
                     it.getString("unit id").lowercase(),
                 )
             }
+        val copiedFromAnotherUnit = savedInfo != null && !savedInfo.uid.equals(uid, true) &&
+            target.record?.let(shelf::allowsCrossDeviceLoad) == true
+        val importing = target.imported != null || copiedFromAnotherUnit
         val bootPrefs = shelf.ctx.getSharedPreferences("bootloader-offers", 0)
         val bootPlan = if (
             chooseBootloader != null && restartAfterBootloader != null &&
@@ -1194,7 +1179,7 @@ internal fun switchConnected(
             FlashWritePlan.create(
                 if (target.update) FlashOperation.UPDATE
                 else if (isPackage) FlashOperation.FRESH
-                else if (target.imported != null) FlashOperation.IMPORT else FlashOperation.RESTORE,
+                else if (importing) FlashOperation.IMPORT else FlashOperation.RESTORE,
                 firmwareBefore,
                 info,
                 input,
@@ -1260,7 +1245,7 @@ internal fun switchConnected(
         val dest = target.record ?: shelf.create(profile, target.newName)
         milestone(TransferMilestone.FlashVerified(product, usedMidi = finishPackage != null))
         report(FLASH_VERIFIED)
-        if (isPackage || target.imported != null) shelf.save(dest, readback, info, title, product, newFamily)
+        if (isPackage || importing) shelf.save(dest, readback, info, title, product, newFamily)
         check(
             prefs
                 .edit()

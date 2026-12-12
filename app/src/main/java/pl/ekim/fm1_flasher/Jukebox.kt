@@ -83,17 +83,24 @@ class Jukebox : Activity() {
     private val art by lazy { LibraryArt(this) }
     private val recordListCache by lazy { RecordListCache(applicationContext) }
     private var cabinet: CabinetView? = null
+    private var resumed = false
+    private var transferNotice: (() -> Unit)? = null
+
+    private fun needsConnectionChecks() =
+        resumed || Transfer.running || Transfer.result != null || reconnectUntil != 0L
+
     private val ticker =
         object : Runnable {
             override fun run() {
+                if (!needsConnectionChecks()) return
                 try {
                     poll()
                 } catch (e: Exception) {
                     ErrorLog.record(this@Jukebox, "USB", "checking the connection", e)
                     if (reconnectProgress == null) waiting(e.message ?: "Connection unavailable.")
                 }
-                cabinet?.invalidate()
-                handler.postDelayed(this, 650)
+                if (resumed) cabinet?.invalidate()
+                if (needsConnectionChecks()) handler.postDelayed(this, 650)
             }
         }
 
@@ -115,8 +122,12 @@ class Jukebox : Activity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         handler.removeCallbacks(ticker)
         handler.post(ticker)
+        val pendingNotice = transferNotice
+        transferNotice = null
+        pendingNotice?.invoke()
         if (!Transfer.running && recordSession != null) {
             refreshRecordSessionOnEntry = true
             refreshRecordRows?.invoke()
@@ -129,12 +140,14 @@ class Jukebox : Activity() {
     }
 
     override fun onPause() {
-        handler.removeCallbacks(ticker)
-        bootloaderReconnect?.reset()
+        resumed = false
+        if (!needsConnectionChecks()) handler.removeCallbacks(ticker)
         super.onPause()
     }
 
     override fun onDestroy() {
+        handler.removeCallbacks(ticker)
+        transferNotice = null
         installerPrompt?.dismiss()
         backupDialog?.dismiss()
         librarySetupDialog?.dismiss()
@@ -502,6 +515,8 @@ class Jukebox : Activity() {
 
     private fun poll() {
         val running = Transfer.running
+        // The transfer worker handles USB access. Only show its interactive prompts in the foreground.
+        if (!resumed && running) return
         val wait = Transfer.recovery
         val phase = wait.phase
         if (!running || progressPhase != phase) {
@@ -579,14 +594,22 @@ class Jukebox : Activity() {
                 else -> null
             }
             waiting(keepCabinet = true)
-            if (result != Transfer.action.completion) notice(result)
-            else if (Transfer.shrubPresetsInstalled) {
+            if (result != Transfer.action.completion) {
+                transferNotice = { notice(result) }
+            } else if (Transfer.shrubPresetsInstalled) {
                 Transfer.shrubPresetsInstalled = false
-                showShrubPresetNotice()
+                transferNotice = ::showShrubPresetNotice
+            }
+            if (resumed) {
+                val pendingNotice = transferNotice
+                transferNotice = null
+                pendingNotice?.invoke()
             }
             return
         }
+        if (!resumed && reconnectUntil == 0L) return
         if (needsLibrary) {
+            if (!resumed) return
             waiting()
             showLibrarySetup()
             return
@@ -600,6 +623,7 @@ class Jukebox : Activity() {
                 returningProduct = null
                 CabinetSession.disconnected()
             }
+            if (!resumed) return
         }
         if (recoveryUnit != null && instrument.recoveryDevice()?.deviceId != recoveryUnit?.attachment) {
             waiting()
@@ -621,7 +645,7 @@ class Jukebox : Activity() {
         waitingLibraryButton?.visibility = if (current == null && recoveryDevice == null &&
             reconnectUntil == 0L && instrument.midi.devices().isEmpty()) View.VISIBLE else View.GONE
         if (page == "recoveryError" && recoveryDevice?.deviceId != failedAttachment) waiting()
-        if (page == "waiting" && recoveryDevice != null &&
+        if (resumed && page == "waiting" && recoveryDevice != null &&
             reconnectProgress == null &&
             (reconnectUntil == 0L || (returningProduct == null && bootloaderReconnect == null))) {
             openRecovery()
@@ -1243,7 +1267,7 @@ class Jukebox : Activity() {
         DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(t))
 
     private fun menu(r: Record, current: Boolean) {
-        val opts = mutableListOf("rename", "duplicate", "backup history")
+        val opts = mutableListOf("rename", "duplicate", "copy to device", "backup history")
         if (current) opts += "update firmware"
         opts += "record art"
         opts += "delete record"
@@ -1273,6 +1297,7 @@ class Jukebox : Activity() {
                                 }
                             }
                         }
+                        "copy to device" -> copyRecordToDevice(r)
                         "record art" -> pickArt("record art", LibraryArt.sleeveNames, LibraryArt.sleeves,
                             art.sleeves(shelf!!, listOf(r)).getValue(r.id)) {
                             guarded {
@@ -1300,6 +1325,34 @@ class Jukebox : Activity() {
                 }
             }
             .show()
+    }
+
+    private fun copyRecordToDevice(record: Record) {
+        val store = requireNotNull(shelf)
+        val source = requireNotNull(profile)
+        val chooser = AlertDialog.Builder(this).setTitle("Copy ${record.dir.name} to device")
+        val rows = LinearLayout(chooser.context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(4), dp(16), dp(8))
+        }
+        val dialog = chooser
+            .setView(ScrollView(chooser.context).apply { addView(rows) })
+            .setNegativeButton("cancel", null)
+            .create()
+        val devices = store.profiles().filter { it.dir.uri != source.dir.uri }
+        if (devices.isEmpty()) rows.addView(text("Create another device profile first.", 16))
+        for (destination in devices) {
+            rows.addView(button(destination.dir.name ?: "device") {
+                dialog.dismiss()
+                readPage({
+                    store.requireRecord(record)
+                    store.copyToDevice(destination, record)
+                }, "Copying record…") { copy ->
+                    notice("Copied ${copy.dir.name} to ${destination.dir.name}.")
+                }
+            }.withArt(LibraryArt.devices[art.device(store, destination)], 58, 39))
+        }
+        dialog.show()
     }
 
     private fun history(r: Record) {
@@ -1355,7 +1408,10 @@ class Jukebox : Activity() {
         var list: List<Release>? = null
         var libraryList: List<Release>? = null
         var status = ""
+        var scrollAnchor: FirmwareScrollAnchor? = null
     }
+
+    private data class FirmwareScrollAnchor(val key: String, val index: Int, val offset: Int)
 
     private fun isFavorite(release: Release) = firmwareFavorites.getBoolean(release.projectKey, false)
 
@@ -1480,6 +1536,7 @@ class Jukebox : Activity() {
         body.addView(status)
         val host = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         body.addView(host)
+        val scroll = body.parent as ScrollView
         var displayed: Map<String, List<Release>>? = null
 
         fun render() {
@@ -1496,11 +1553,14 @@ class Jukebox : Activity() {
                 .associateBy { it.first().groupKey }
             if (displayed == groups) return
             displayed = groups
-            val scroll = body.parent as ScrollView
             val previousScroll = scroll.scrollY
             host.removeAllViews()
-            if (groups.isEmpty() && all != null) host.addView(text("No matching firmware.", 15, grey))
-            for (values in groups.values) {
+            if (groups.isEmpty() && all != null) {
+                state.scrollAnchor = null
+                host.addView(text("No matching firmware.", 15, grey))
+            }
+            for ((index, entry) in groups.entries.withIndex()) {
+                val (key, values) = entry
                 val name = values.first().name
                 val row = LinearLayout(this).apply {
                     gravity = Gravity.CENTER_VERTICAL
@@ -1508,7 +1568,10 @@ class Jukebox : Activity() {
                     setPadding(dp(16), dp(8), dp(16), dp(8))
                     minimumHeight = dp(48)
                     isFocusable = true
-                    setOnClickListener { guarded { versions(name, values, update, state) } }
+                }
+                row.setOnClickListener {
+                    state.scrollAnchor = FirmwareScrollAnchor(key, index, scroll.scrollY - host.top - row.top)
+                    guarded { versions(name, values, update, state) }
                 }
                 val label = if (values.any { it.offlineReady }) "$name · offline" else name
                 row.contentDescription = label + if (isFavorite(values.first())) ", favorite" else ""
@@ -1520,7 +1583,24 @@ class Jukebox : Activity() {
                 }, LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginStart = dp(10) })
                 host.addView(row)
             }
-            if (previousScroll > 0) host.post { scroll.scrollTo(0, previousScroll) }
+            val anchor = state.scrollAnchor
+            if (anchor != null && groups.isNotEmpty()) {
+                val index = groups.keys.indexOf(anchor.key).takeIf { it >= 0 }
+                    ?: anchor.index.coerceAtMost(groups.size - 1)
+                val row = host.getChildAt(index)
+                val tree = host.viewTreeObserver
+                tree.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+                    override fun onPreDraw(): Boolean {
+                        if (tree.isAlive) tree.removeOnPreDrawListener(this)
+                        else host.viewTreeObserver.removeOnPreDrawListener(this)
+                        if (displayed === groups && row.isAttachedToWindow && state.scrollAnchor === anchor) {
+                            scroll.scrollTo(0, host.top + row.top + anchor.offset)
+                            state.scrollAnchor = null
+                        }
+                        return true
+                    }
+                })
+            } else if (previousScroll > 0) host.post { scroll.scrollTo(0, previousScroll) }
         }
 
         onCatalogUpdated = {
@@ -1606,6 +1686,38 @@ class Jukebox : Activity() {
         }
     }
 
+    private fun downloadOffline(release: Release, state: CatalogViewState, control: Button, saved: (Release) -> Unit) {
+        val store = requireNotNull(shelf)
+        val token = epoch
+        val label = control.text
+        control.isEnabled = false
+        control.text = "downloading…"
+        catalogReader.execute {
+            val result = runCatching { Catalog(store).saveOffline(release) }
+            runOnUiThread {
+                if (isDestroyed || shelf?.root?.uri != store.root.uri) return@runOnUiThread
+                result.onSuccess { rows ->
+                    val downloaded = rows.single { it.hash == release.hash }
+                    if (catalogRoot == store.root.uri) {
+                        catalogRows = rows
+                        catalogHistory.replaceAll { _, (versions, next) ->
+                            versions.map { if (it.hash == downloaded.hash) downloaded else it } to next
+                        }
+                    }
+                    state.libraryList = rows
+                    state.list = rows
+                    if (epoch == token) saved(downloaded) else onCatalogUpdated?.invoke()
+                }.onFailure {
+                    if (epoch == token) {
+                        control.text = label
+                        control.isEnabled = true
+                        notice(it.message ?: "Could not download the firmware.")
+                    }
+                }
+            }
+        }
+    }
+
     private fun versions(name: String, values: List<Release>, update: Record?, state: CatalogViewState) {
         base("versions", name) { catalog(update, state) }
         val releases = values.displayVersions()
@@ -1660,6 +1772,14 @@ class Jukebox : Activity() {
         }
         if (!state.libraryOnly) action(if (update == null) "create record" else "update") {
             chooseRelease(selected, update)
+        } else if (selected.canInstall && !selected.offlineReady) {
+            body.addView(button("download") {}.apply {
+                setOnClickListener {
+                    downloadOffline(selected, state, this) { saved ->
+                        versions(name, values.map { if (it.hash == saved.hash) saved else it }, update, state)
+                    }
+                }
+            })
         }
         values.firstOrNull { it.website.isNotBlank() }?.website?.let { website ->
             action("visit website") { link(website) }
@@ -1727,8 +1847,18 @@ class Jukebox : Activity() {
             }
             for (v in earlier) {
                 val label = v.offlineVersionLabel()
-                if (state.libraryOnly) list.addView(text(label, 16, grey))
-                else list.addView(button(label) { chooseRelease(v, update) })
+                when {
+                    !state.libraryOnly -> list.addView(button(label) { chooseRelease(v, update) })
+                    v.offlineReady -> list.addView(text(label, 16, grey))
+                    else -> list.addView(button("download $label") {}.apply {
+                        setOnClickListener {
+                            downloadOffline(v, state, this) { saved ->
+                                available[saved.hash] = saved
+                                renderVersions()
+                            }
+                        }
+                    })
+                }
             }
         }
         renderVersions()
@@ -1742,7 +1872,8 @@ class Jukebox : Activity() {
         val local = (state.libraryList.orEmpty() + values).distinctBy { it.hash }
         fun addHistory(found: List<Release>) {
             val compatible = found.filter { state.libraryOnly || it.chip != "old" || profile?.chip == "old" }
-            for (release in compatible) available[release.hash] = release
+            val saved = state.libraryList.orEmpty().filter { it.local != null }.associateBy { it.hash }
+            for (release in compatible) available[release.hash] = saved[release.hash] ?: release
             val identified = compatible.filter { it.local != null }.associateBy { it.hash }
             state.list = state.list?.map { identified[it.hash] ?: it }
             state.libraryList = state.libraryList?.map { identified[it.hash] ?: it }

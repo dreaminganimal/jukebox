@@ -170,8 +170,8 @@ class LibraryTest {
         }
         assertArrayEquals(bank, store.bytes(requireNotNull(archive.findFile(ShrubPresetBank.FILE))))
         catalog.prepareShrubBank(official) { error("The cached bank should be reused") }
-        catalog.recordPreparedInstaller(FirmwarePackage.inspect(raw))
-        assertTrue(CatalogSnapshot(store).read().orEmpty().any { it.hash == official.hash && it.offlineReady })
+        val local = requireNotNull(archive.findFile("SHRUB 2.07.fwsc"))
+        assertTrue(catalog.saveOffline(official.copy(local = local)).any { it.hash == official.hash && it.offlineReady })
     }
 
     @Test
@@ -1059,6 +1059,107 @@ class LibraryTest {
         val snapshot = store.history(importedRecord).single()
         assertEquals(flash.diagnostics.uid, snapshot.info.getString("unit id"))
         assertArrayEquals(memory, store.readSave(snapshot))
+
+        val sourceProfile = store.profile("donor", "old")
+        val sourceInfo = flash.diagnostics.copy(flashId = 0x856014L, uid = "1234567890abcdef")
+        store.bind(sourceProfile, sourceInfo)
+        val sourceRecord = store.create(sourceProfile, "Live Beats")
+        donor[0xfd000] = 56
+        val sourceSave = store.save(sourceRecord, donor, sourceInfo, "Custom", packageInfo.identity.toString(), "Custom")
+        store.saveRecordArt(sourceRecord, "ribbon")
+        val copied = store.copyToDevice(pink, sourceRecord)
+        assertEquals("Live Beats", copied.dir.name)
+        assertEquals("ribbon", store.recordArt(copied))
+        assertNotEquals(sourceRecord.id, copied.id)
+        assertEquals("Live Beats 2", store.copyToDevice(pink, sourceRecord).dir.name)
+        val copiedSave = store.history(copied).single()
+        assertEquals(sourceSave.info.toString(), copiedSave.info.toString())
+        assertArrayEquals(donor, store.readSave(copiedSave))
+        assertArrayEquals(memory, store.readSave(snapshot))
+        switchConnected(store, pink, null, Target(record = copied, save = copiedSave), donor, flash) {}
+        assertEquals(56, memory[0xfd000].toInt())
+        assertEquals(old[FlashLayout.FACTORY + 12], memory[FlashLayout.FACTORY + 12])
+        assertEquals(setOf(flash.diagnostics.uid, sourceInfo.uid),
+            store.history(copied).map { it.info.getString("unit id") }.toSet())
+        assertEquals(sourceInfo.uid, store.history(sourceRecord).single().info.getString("unit id"))
+    }
+
+    @Test
+    fun catalogBackRestoresTheSelectedRowAndItsOffsetEvenIfTheListChanges() {
+        val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
+        val activity = controller.get()
+        val store = library()
+        fun field(name: String) = Jukebox::class.java.getDeclaredField(name).apply { isAccessible = true }
+        field("shelf").set(activity, store)
+        field("catalogRoot").set(activity, store.root.uri)
+        val releases = (0..49).map {
+            Release("Firmware %02d".format(java.util.Locale.ROOT, it), "1.0", "release-$it",
+                "FM-1_123", "any", hubUrl = "https://example.com/$it.fwsc")
+        }
+        field("catalogRows").set(activity, releases)
+        val stateClass = Jukebox::class.java.declaredClasses.single { it.simpleName == "CatalogViewState" }
+        val state = stateClass.getDeclaredConstructor(Boolean::class.javaPrimitiveType)
+            .apply { isAccessible = true }.newInstance(true)
+        val catalog = Jukebox::class.java.getDeclaredMethod("catalog", Record::class.java, stateClass)
+            .apply { isAccessible = true }
+        fun layout() {
+            val view = activity.window.decorView
+            view.measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(480, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY),
+            )
+            view.layout(0, 0, 480, 800)
+            view.viewTreeObserver.dispatchOnPreDraw()
+        }
+        fun body() = field("body").get(activity) as android.widget.LinearLayout
+        fun rows() = body().getChildAt(body().childCount - 1) as android.widget.LinearLayout
+        fun scroll() = body().parent as android.widget.ScrollView
+        fun rowPosition(index: Int) = rows().top + rows().getChildAt(index).top
+        try {
+            catalog.invoke(activity, null, state)
+            layout()
+            scroll().scrollTo(0, rowPosition(24) - 30)
+            assertTrue(scroll().scrollY > 0)
+            val offset = rowPosition(24) - scroll().scrollY
+            rows().getChildAt(24).performClick()
+            assertEquals("versions", field("page").get(activity))
+
+            // A refreshed list has dropped a row above the selected firmware.
+            field("catalogRows").set(activity, releases.drop(1))
+            activity.onBackPressed()
+            layout()
+            assertEquals("Firmware 24", rows().getChildAt(23).contentDescription)
+            assertEquals(offset, rowPosition(23) - scroll().scrollY)
+
+            // If deleting the last offline copy removes the group, its neighbor takes that spot.
+            rows().getChildAt(23).performClick()
+            field("catalogRows").set(activity, releases.drop(1).filterNot { it.name == "Firmware 24" })
+            activity.onBackPressed()
+            layout()
+            assertEquals("Firmware 25", rows().getChildAt(23).contentDescription)
+            assertEquals(offset, rowPosition(23) - scroll().scrollY)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun reconnectWindowKeepsTickingWhenTheActivityIsPaused() {
+        val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
+        val activity = controller.get()
+        val reconnectUntil = Jukebox::class.java.getDeclaredField("reconnectUntil").apply { isAccessible = true }
+        activity.getSharedPreferences("jukebox", 0).edit().putString("root", library().root.uri.toString()).commit()
+        reconnectUntil.setLong(activity, android.os.SystemClock.elapsedRealtime() + 1200)
+        try {
+            controller.pause()
+            val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+            main.idleFor(java.time.Duration.ofMillis(600))
+            assertTrue(reconnectUntil.getLong(activity) > 0)
+            main.idleFor(java.time.Duration.ofMillis(1000))
+            assertEquals(0L, reconnectUntil.getLong(activity))
+        } finally {
+            controller.stop().destroy()
+        }
     }
 
     @Test
@@ -1106,11 +1207,11 @@ class LibraryTest {
         star.performClick()
         assertEquals("Remove After Images from favorites", star.contentDescription)
         versions.invoke(activity, latest.name, listOf(latest, old), null, view.newInstance(true))
-        assertEquals(listOf("visit website", "previous versions"), actions().map { it.text.toString() })
+        assertEquals(listOf("download", "visit website", "previous versions"), actions().map { it.text.toString() })
         star("Remove After Images from favorites").performClick()
         assertNotNull(star("Add After Images to favorites"))
         actions().last().performClick()
-        assertTrue(actions().isEmpty())
+        assertEquals(listOf("download 3.9"), actions().map { it.text.toString() })
         versions.invoke(activity, latest.name, listOf(latest), null, view.newInstance(true))
         assertTrue(actions().none { it.visibility == android.view.View.VISIBLE && it.text.toString().startsWith("previous versions") })
         controller.pause().stop().destroy()

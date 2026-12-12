@@ -348,9 +348,10 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
         if (pkg.product == "FM-1_123" || repo.equals("HistoryOfSky/m-pyre", true)) {
             if (pkg.hash == "aa6ed19b0cc13b703cfefb5fb972cb8e4f881a93894eba2d72944447e7430728")
                 return has("M-PYRE-1.0.3", "soundpack.bin")
-            val version = identityTitles[pkg.product].orEmpty().firstOrNull { it.hash == pkg.hash }?.version
-                ?: return false
-            return has(safeName("M-PYRE-$version"), "soundpack.bin", "soundpack.json")
+            val folder = shelf.firmware.findFile(safeName("M-PYRE-${release.version}")) ?: return false
+            val receipt = folder.findFile("soundpack.json") ?: return false
+            return folder.findFile("soundpack.bin")?.isFile == true &&
+                runCatching { shelf.json(receipt).optString("firmware") == pkg.hash }.getOrDefault(false)
         }
         return true
     }
@@ -665,6 +666,50 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
         return pack
     }
 
+    internal data class PreparedInstaller(
+        val bytes: ByteArray,
+        val install: PackageInstall,
+        val shrubPresets: Pair<ShrubPresetBank, String>?,
+        val soundPack: SoundPack?,
+        val loomBank: LoomBank?,
+        val vnlBank: VnlBank?,
+        val loomResource: FlashResource?,
+    )
+
+    internal fun prepareInstall(
+        release: Release,
+        update: Boolean,
+        report: (String) -> Unit = {},
+    ): PreparedInstaller {
+        report("checking firmware")
+        val bytes = prepare(release)
+        val install = PackageInstall(FirmwarePackage.inspect(bytes))
+        val firmware = install.firmware
+        val shrubPresets = release.takeIf { it.isShrub && !update }?.let {
+            check(firmware.parts.any { part -> part.type == 102 && part.name == "crcs.bin" } &&
+                install.resources.any { resource -> resource.start == 0xea000 }) {
+                "This installer does not match the SHRUB preset installation format."
+            }
+            report("checking the FjordLead 1 bank")
+            prepareShrubBank(it) to it.versionKey
+        }
+        val soundPack = prepareSoundPack(release, firmware)
+        if (LoomRelease.parse(firmware.identity) != null) report("checking the LOOM-8 factory sample bank")
+        val loomBank = prepareLoomBank(firmware)
+        val vnlBank = prepareVnlBank(firmware, release.repo)
+        val loomResource = prepareLoomResource(install)
+        return PreparedInstaller(bytes, install, shrubPresets, soundPack, loomBank, vnlBank, loomResource)
+    }
+
+    internal fun saveOffline(release: Release): List<Release> {
+        val prepared = prepareInstall(release, update = false)
+        val rows = recordPreparedInstaller(prepared.install.firmware)
+        check(rows.any { it.hash == prepared.install.firmware.sha256 && it.offlineReady }) {
+            "The firmware and its required files could not be saved for offline use."
+        }
+        return rows
+    }
+
     fun prepare(r: Release): ByteArray =
         prepare(r) { download(it, FirmwarePackage.MAX_SIZE, true) }
 
@@ -717,14 +762,13 @@ class Catalog(private val shelf: Shelf, private val fetchHub: (() -> ByteArray)?
         return data
     }
 
-    internal fun recordPreparedInstaller(pkg: FirmwarePackage) {
+    internal fun recordPreparedInstaller(pkg: FirmwarePackage) =
         CatalogSnapshot(shelf).update { releases ->
             releases.map {
                 if (it.hash != pkg.sha256 || it.local == null) it
                 else it.copy(offlineReady = offlineReady(LocalInstaller(pkg.sha256, pkg.identity.toString()), it))
             }
         }
-    }
 
     private fun rememberPackage(r: Release) {
         shelf.ctx

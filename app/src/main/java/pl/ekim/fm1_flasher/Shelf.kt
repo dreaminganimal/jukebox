@@ -413,7 +413,16 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
         }
     }
 
-    fun duplicate(profile: Profile, record: Record, name: String): Record {
+    fun copyToDevice(profile: Profile, record: Record): Record {
+        val original = requireNotNull(record.dir.name)
+        val name = original.takeIf { profile.dir.findFile(it) == null } ?: duplicateName(profile, record)
+        return duplicate(profile, record, name, portable = true)
+    }
+
+    internal fun allowsCrossDeviceLoad(record: Record): Boolean =
+        recordMetadata(record.dir)?.let { json(it).optBoolean("cross-device copy") } == true
+
+    fun duplicate(profile: Profile, record: Record, name: String, portable: Boolean = false): Record {
         val label = validName(name)
         require(profile.dir.findFile(label) == null) { "A record with this name already exists." }
         val id = UUID.randomUUID().toString()
@@ -421,6 +430,7 @@ class Shelf(val ctx: Context, val root: DocumentFile) {
             ?: error("Cannot create the duplicate record.")
         try {
             val original = recordMetadata(record.dir)?.let(::json) ?: JSONObject()
+            if (portable) original.put("cross-device copy", true)
             metadata(staged, "record.json", original.put("id", id))
             for (snapshot in history(record)) {
                 val filename = requireNotNull(snapshot.file.name)
