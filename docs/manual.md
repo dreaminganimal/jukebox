@@ -6,8 +6,15 @@ jukebox switches firmware on the M-VAVE FM-1 over USB. A **record** is a saved f
 
 - Install the APK from [Releases](https://github.com/dreaminganimal/jukebox/releases). Use Android 13 or newer and a data-capable USB cable. Your phone or tablet needs USB host and MIDI support.
 - On first launch, tap **proceed**, then **Use this folder → Allow**. If Android opens somewhere else, select **Downloads → jukebox**.
-- Connect one FM-1. Select its profile or tap **+ new device** and choose its name, chip generation, and icon.
+- Connect one FM-1. In **device profiles**, select its profile or tap **+ new profile**. Enter a **profile name**, choose the **flash chip** and **device icon**, then tap **create profile**.
 - On the first transfer, jukebox checks the flash chip and pairs the profile with the physical unit. If you selected the wrong profile, choose the correct one before continuing.
+
+## Duplicate a device profile
+
+- In **device profiles**, open **⋯** next to the profile you want to copy and tap **duplicate**.
+- The **duplicate profile** form starts with the original name, flash chip, and device icon. Edit any of them and tap **create profile**. If the name is already taken, jukebox adds the next available number, such as **Pink 2**.
+- The app returns to **device profiles** and shows **refreshing…** while it copies the records, sleeve artwork, and full backup history. The new profile appears when the copy is complete. If copying fails, a pop-up explains why.
+- Pair the copy separately when you use it with another FM-1. The original profile keeps its pairing and its “on device” record.
 
 ## Create, back up, or switch records
 
@@ -28,12 +35,14 @@ jukebox switches firmware on the M-VAVE FM-1 over USB. A **record** is a saved f
 - **Download for offline use.** With the FM-1 unplugged, open **firmware library** and choose a firmware. Tap **download** for the version shown, or open **previous versions** and tap a button like **download 1.2.1**. Jukebox saves the installer and any required companion files in the firmware folder. The saved version is marked “offline”.
 - A library row marked “offline” has at least one version ready to install offline. Check the label beside the version or open **previous versions** to see which one.
 - To remove an installer, tap **delete offline**, choose the version, and tap **proceed**. This removes its local installer files and leaves records and backups intact.
+- **refreshing…** appears in the header while the firmware, device profiles, or records list is updating. Cached entries stay visible during the refresh.
 
 ## Follow a transfer
 
 - A checkmark means a step is complete. The arrow and bright text show what’s happening now.
 - Jukebox reads and verifies the outgoing flash backup before it writes new firmware. Some installers then use USB MIDI to load extra components before final verification.
 - Keep the FM-1 powered and connected through verification and reconnect. Android may ask for USB access again when the FM-1 changes USB modes.
+- The screen stays on during an active backup or transfer, including any reconnect needed to finish it. Android’s normal screen timeout resumes when the operation ends.
 - The checklist stays visible while jukebox waits for the FM-1 to reconnect. If the wait times out, reconnect the FM-1 and choose its profile.
 
 <p align="center">
@@ -49,9 +58,13 @@ jukebox switches firmware on the M-VAVE FM-1 over USB. A **record** is a saved f
 ## Move or recover your library
 
 - Copy the entire library folder, normally `Downloads/jukebox`. On another phone or after reinstalling, grant access to that folder or select it in **settings → choose folder**. Choosing a different folder leaves your old library where it is.
-- `firmware/` holds installers and any companion files. `records/` holds a folder for each device, then a folder for each record. Keep the profile and record JSON files so jukebox can recover the device binding, record identity, and artwork.
+- `firmware/` holds installers and any companion files. `records/` holds a folder for each device profile, then a folder for each record. Keep the profile and record JSON files so jukebox can recover the device binding, record identity, and artwork.
 - Each timestamped `.bin` holds the full flash image. Keep it with its matching `.json`, which includes the checksum and device information used to verify the backup. Byte-identical consecutive backups in the same record keep the newest timestamp.
 - To move a record between libraries, copy its whole folder, including `record.json`. Within one library, use **copy to device** to transfer a record between profiles. If you only have a BIN file, import it through **+ new record → from file**.
+
+## Switch themes
+
+- Tap the moon at the top right of **settings** to switch to dark mode. Tap the sun to return to light mode. jukebox remembers your choice.
 
 ## Technical notes
 

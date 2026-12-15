@@ -16,6 +16,7 @@ jukebox is an Android app for quickly and easily switching between firmware on t
 - **What’s in a record?** A record keeps the backup history for one firmware setup, including its presets, songs, and projects. You can keep separate records for different setups that use the same firmware.
 - **How do I create a record?** Tap "+ new record" to choose firmware from the catalog or import an installer or a full FM-1 backup.
 - **How do I back up or restore a record?** Tap the record marked "on device" to back it up without switching. To restore, tap another record for its latest backup or open its three-dot menu to choose an earlier one.
+- **How do I copy a device profile?** In **device profiles**, tap **⋯ → duplicate** to copy its records, artwork, and backup history.
 - **Where are my files?** Navigate to your library folder (default `Downloads/jukebox`). `records/` holds your device profiles and backups. `firmware/` holds installers you’ve downloaded or added yourself. Copy the whole library folder to take it with you.
 
 <!-- An unmatched fragment keeps GitHub from opening these screenshots at full size. -->
@@ -30,11 +31,11 @@ jukebox is an Android app for quickly and easily switching between firmware on t
 1. Get the APK from [Releases](../../releases).
 2. On an Android 13 or newer phone with USB host and MIDI support, connect one FM-1 with a data-capable USB cable.
 3. On first launch, approve access to `Downloads/jukebox` in Android’s folder picker.
-4. Create a device profile, select its flash chip generation, and tap "+ new record" to browse the catalog or import a file.
+4. In **device profiles**, select your profile or tap **+ new profile** and choose its flash chip generation. Then tap "+ new record" to browse the catalog or import a file.
 
 On your first switch, jukebox saves the existing setup under the detected firmware name when available.
 
-See the [jukebox manual](docs/manual.md) for backups, firmware browsing, and troubleshooting.
+See the [jukebox manual](docs/manual.md) for device profiles, backups, firmware browsing, and troubleshooting.
 
 ## Build from Source
 
