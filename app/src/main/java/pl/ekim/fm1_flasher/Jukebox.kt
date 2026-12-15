@@ -12,6 +12,7 @@ import android.text.Editable
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.method.LinkMovementMethod
+import android.text.style.ForegroundColorSpan
 import android.text.style.URLSpan
 import android.text.TextWatcher
 import android.view.*
@@ -31,6 +32,15 @@ class Jukebox : Activity() {
     private var onCatalogUpdated: (() -> Unit)? = null
     private val catalogHistory = mutableMapOf<String, Pair<List<Release>, Int?>>()
     private val reader = Executors.newSingleThreadExecutor()
+    private val profileReader = Executors.newSingleThreadExecutor()
+    private data class DeviceRow(val profile: Profile, val name: String, val icon: Int, val uid: String?)
+    private data class DeviceListSnapshot(val root: String, val store: Shelf, val rows: List<DeviceRow>)
+    private var deviceListSnapshot: DeviceListSnapshot? = null
+    private var deviceListRequest = 0
+    private var checkingProfiles = false
+    private var copyingProfile = false
+    private var onProfilesUpdated: (() -> Unit)? = null
+    private var pendingProfileError: Pair<String, String>? = null
     private val recordSelectionReader = Executors.newSingleThreadExecutor()
     private val prefs by lazy { getSharedPreferences("jukebox", 0) }
     private val instrument by lazy { Instrument(applicationContext) }
@@ -74,14 +84,19 @@ class Jukebox : Activity() {
     )
     private var recordSession: RecordSession? = null
     private var refreshRecordSessionOnEntry = false
-    private val white = Color.rgb(255, 239, 209)
-    private val grey = Color.rgb(234, 211, 180)
-    private val ink = Color.rgb(63, 41, 31)
-    private val walnut = Color.rgb(89, 58, 42)
-    private val paper = Color.rgb(232, 205, 165)
-    private val darkWood = Color.rgb(73, 48, 36)
+    private var nightMode = false
+    private var nightShutdown: CabinetMotion? = null
+    private val colors get() = if (nightMode) JukeboxColors.Espresso else JukeboxColors.Light
+    private val nightContext by lazy { ContextThemeWrapper(this, R.style.JukeboxNightTheme) }
+    private val uiContext get() = if (nightMode) nightContext else this
+    private val white get() = colors.text
+    private val grey get() = colors.secondary
+    private val ink get() = colors.keyText
+    private val paper get() = colors.key
+    private val darkWood get() = colors.shadow
     private val art by lazy { LibraryArt(this) }
     private val recordListCache by lazy { RecordListCache(applicationContext) }
+    private val recordMetadataCache = RecordMetadataCache()
     private var cabinet: CabinetView? = null
     private var resumed = false
     private var transferNotice: (() -> Unit)? = null
@@ -99,14 +114,16 @@ class Jukebox : Activity() {
                     ErrorLog.record(this@Jukebox, "USB", "checking the connection", e)
                     if (reconnectProgress == null) waiting(e.message ?: "Connection unavailable.")
                 }
-                if (resumed) cabinet?.invalidate()
+                if (resumed && !nightMode) cabinet?.invalidate()
                 if (needsConnectionChecks()) handler.postDelayed(this, 650)
             }
         }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        nightMode = prefs.getBoolean("nightMode", false)
         window.setDecorFitsSystemWindows(false)
+        applySystemBarPalette()
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         libraryPickerOpen = state?.getBoolean("libraryPickerOpen") == true
         waiting(keepCabinet = Transfer.running || Transfer.result != null)
@@ -128,6 +145,10 @@ class Jukebox : Activity() {
         val pendingNotice = transferNotice
         transferNotice = null
         pendingNotice?.invoke()
+        showProfileError()
+        if (page == "devices" && !checkingProfiles && !copyingProfile) {
+            prefs.getString("root", null)?.let(::refreshProfiles)
+        }
         if (!Transfer.running && recordSession != null) {
             refreshRecordSessionOnEntry = true
             refreshRecordRows?.invoke()
@@ -154,11 +175,22 @@ class Jukebox : Activity() {
         recoveryUnit?.close()
         catalogReader.shutdownNow()
         reader.shutdownNow()
+        profileReader.shutdownNow()
         recordSelectionReader.shutdownNow()
         super.onDestroy()
     }
 
     private fun dp(v: Int) = (resources.displayMetrics.density * v).toInt()
+
+    @Suppress("DEPRECATION")
+    private fun applySystemBarPalette() {
+        // On edge-to-edge displays, the system bars also show the root background.
+        window.statusBarColor = colors.footer
+        // Gesture navigation shows the root's footer color through its transparent bar.
+        // Three-button navigation can still draw an opaque window bar.
+        window.navigationBarColor = colors.footer
+        window.navigationBarDividerColor = colors.footer
+    }
 
     private fun text(s: String, size: Int = 16, tint: Int = white) =
         TextView(this).apply {
@@ -177,10 +209,11 @@ class Jukebox : Activity() {
         waitingLibraryButton = null
         refreshRecordRows = null
         onCatalogUpdated = null
+        onProfilesUpdated = null
         val root =
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setBackgroundColor(0xff503428.toInt())
+                setBackgroundColor(colors.footer)
             }
         root.setPadding(0,0,0,0)
         root.setOnApplyWindowInsetsListener { view, insets ->
@@ -204,15 +237,20 @@ class Jukebox : Activity() {
         if (back != null) head.addView(button("back", back))
         if (!needsLibrary && reconnectProgress == null && id !in listOf("settings", "progress", "busy"))
             head.addView(button("settings") { settings() })
-        head.setBackgroundColor(0xff503428.toInt())
+        head.setBackgroundColor(colors.footer)
         head.setPadding(dp(16),dp(3),dp(16),dp(3))
-        cabinet = CabinetView(this).also { root.addView(it, LinearLayout.LayoutParams(-1, -2)) }
+        cabinet = CabinetView(
+            this,
+            motion = nightShutdown ?: CabinetSession.motion,
+            lightsOff = nightMode && nightShutdown == null,
+        )
+            .also { root.addView(it, LinearLayout.LayoutParams(-1, -2)) }
         root.addView(View(this).apply { setBackgroundColor(darkWood) }, LinearLayout.LayoutParams(-1, dp(6)))
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val radius = dp(34).toFloat()
             background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(walnut)
+                setColor(this@Jukebox.colors.panel)
                 cornerRadii = floatArrayOf(0f,0f,0f,0f,radius,radius,radius,radius)
             }
             clipToOutline = true
@@ -241,6 +279,22 @@ class Jukebox : Activity() {
         body.addView(text(title, 27))
     }
 
+    private fun addHeadingAction(control: View, size: Int = dp(48)) {
+        val heading = body.getChildAt(0)
+        body.removeViewAt(0)
+        body.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(heading, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(control, LinearLayout.LayoutParams(size, size))
+        }, 0)
+    }
+
+    private fun refreshIndicator() = text("refreshing…", 14, grey).apply {
+        visibility = View.GONE
+        setPadding(dp(8), paddingTop, 0, paddingBottom)
+        addHeadingAction(this, -2)
+    }
+
     private fun keyFace(color: Int, radius: Int) = android.graphics.drawable.GradientDrawable().apply {
         setColor(color)
         cornerRadius = dp(radius).toFloat()
@@ -251,11 +305,23 @@ class Jukebox : Activity() {
             setLayerInset(1,0,0,0,dp(4))
         }
 
+    private fun raisedCircle(): android.graphics.drawable.LayerDrawable {
+        fun circle(color: Int) = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.OVAL
+            setColor(color)
+        }
+        val inset = dp(2)
+        return android.graphics.drawable.LayerDrawable(arrayOf(circle(darkWood), circle(paper))).apply {
+            setLayerInset(0, inset, 2 * inset, inset, 0)
+            setLayerInset(1, inset, 0, inset, 2 * inset)
+        }
+    }
+
     private fun View.keyBackground(color: Int) {
         backgroundTintList = null
         stateListAnimator = null
         background = android.graphics.drawable.InsetDrawable(
-            android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x307e5432),
+            android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(colors.keyPressed),
                 raisedFace(color,7), null), dp(2),dp(3),dp(2),dp(3))
         setPadding(dp(10),dp(7),dp(10),dp(8))
     }
@@ -270,7 +336,7 @@ class Jukebox : Activity() {
             minWidth = dp(48)
             minimumWidth = dp(48)
             setTextColor(android.content.res.ColorStateList(
-                arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()), intArrayOf(0xff856f60.toInt(), ink)))
+                arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()), intArrayOf(colors.keyDisabled, ink)))
             keyBackground(paper)
             setOnClickListener { guarded(action) }
         }
@@ -287,12 +353,12 @@ class Jukebox : Activity() {
                 backgroundTintList = null
                 stateListAnimator = null
                 background = android.graphics.drawable.RippleDrawable(
-                    android.content.res.ColorStateList.valueOf(0x307e5432), null, null)
+                    android.content.res.ColorStateList.valueOf(colors.keyPressed), null, null)
             }
         }
         card.addView(row)
         detail?.let {
-            card.addView(text(it, 13, 0xff704f3a.toInt()).apply {
+            card.addView(text(it, 13, colors.keyDetail).apply {
                 setPadding(dp(14), 0, dp(12), dp(8))
             })
         }
@@ -314,7 +380,7 @@ class Jukebox : Activity() {
         val token = epoch
         val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val scroll = ScrollView(this).apply { addView(rows) }
-        val dialog = AlertDialog.Builder(this).setTitle(title).setView(scroll)
+        val dialog = AlertDialog.Builder(uiContext).setTitle(title).setView(scroll)
             .setNegativeButton("cancel", null).create()
         val columns = if (icons.size > 8 && resources.configuration.screenWidthDp >= 350) 3 else 2
         names.indices.chunked(columns).forEach { chunk ->
@@ -331,7 +397,7 @@ class Jukebox : Activity() {
                 tile.setCompoundDrawables(null,icon,null,null)
                 tile.contentDescription = names[index]
                 tile.isSelected = index == selected
-                if (tile.isSelected) tile.keyBackground(0xffdfad77.toInt())
+                if (tile.isSelected) tile.keyBackground(colors.keySelected)
                 row.addView(tile, LinearLayout.LayoutParams(0,-2,1f))
             }
             repeat(columns - chunk.size) { row.addView(View(this), LinearLayout.LayoutParams(0,1,1f)) }
@@ -356,13 +422,13 @@ class Jukebox : Activity() {
         val message = SpannableString("FjordLead 1 presets installed. Visit $url for additional presets.")
         val start = message.indexOf(url)
         message.setSpan(URLSpan(url), start, start + url.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        val dialog = AlertDialog.Builder(this).setMessage(message).setPositiveButton("ok", null).show()
+        val dialog = AlertDialog.Builder(uiContext).setMessage(message).setPositiveButton("ok", null).show()
         dialog.findViewById<TextView>(android.R.id.message)?.movementMethod = LinkMovementMethod.getInstance()
     }
 
     private fun notice(message: String) {
         if (!isFinishing && !isDestroyed)
-            AlertDialog.Builder(this).setMessage(message).setPositiveButton("ok", null).show()
+            AlertDialog.Builder(uiContext).setMessage(message).setPositiveButton("ok", null).show()
     }
 
     private fun waiting(message: String = "Connect an FM-1 with a USB data cable.", keepCabinet: Boolean = false) {
@@ -399,7 +465,7 @@ class Jukebox : Activity() {
             showBackupName(wait, prompt, wait::cancel)
             return
         }
-        val builder = AlertDialog.Builder(this)
+        val builder = AlertDialog.Builder(uiContext)
         val rows = listOf("+ new record") + records.map { "${it.dir.name}\n${prompt.title}" }
         val list = ListView(builder.context).apply {
             id = android.R.id.list
@@ -431,12 +497,12 @@ class Jukebox : Activity() {
     }
 
     private fun showBackupName(wait: RecoveryWait, prompt: BackupPrompt, cancel: () -> Unit) {
-        val input = EditText(this).apply {
+        val input = EditText(uiContext).apply {
             setSingleLine()
             setText(prompt.suggestedName)
             selectAll()
         }
-        val dialog = AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(uiContext)
             .setTitle("Name a new record for this backup")
             .setMessage("Your FM-1 is running ${prompt.title}.")
             .setView(input)
@@ -460,7 +526,7 @@ class Jukebox : Activity() {
     }
 
     private fun manualDownloadDialog(wait: RecoveryWait, message: String): AlertDialog {
-        val dialog = AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(uiContext)
             .setTitle("Enter download mode")
             .setMessage(message)
             .setNegativeButton("cancel") { _, _ -> wait.cancel() }
@@ -477,7 +543,7 @@ class Jukebox : Activity() {
             "ignore" to BootloaderChoice.IGNORE,
             "ignore always" to BootloaderChoice.IGNORE_ALWAYS,
         )
-        return AlertDialog.Builder(this)
+        return AlertDialog.Builder(uiContext)
             .setTitle("Install m-bootloader 2.4?")
             .setItems(choices.map { it.first }.toTypedArray()) { _, index ->
                 wait.chooseBootloader(choices[index].second)
@@ -497,7 +563,7 @@ class Jukebox : Activity() {
         for ((index, step) in progress.steps.withIndex()) {
             val complete = index < current
             val active = index == current
-            val color = if (active) white else if (complete) 0xffc9a988.toInt() else grey
+            val color = if (active) colors.progressActive else if (complete) colors.progressCompleted else grey
             val label = when {
                 complete -> progress.completedLabels[step] ?: step.complete
                 active -> message.ifBlank { step.upcoming }
@@ -515,6 +581,11 @@ class Jukebox : Activity() {
 
     private fun poll() {
         val running = Transfer.running
+        val screenOn = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        val keepScreenOn = if (running) screenOn else 0
+        if ((window.attributes.flags and screenOn) != keepScreenOn) {
+            window.setFlags(keepScreenOn, screenOn)
+        }
         // The transfer worker handles USB access. Only show its interactive prompts in the foreground.
         if (!resumed && running) return
         val wait = Transfer.recovery
@@ -657,8 +728,9 @@ class Jukebox : Activity() {
             waiting("Connect one FM-1 at a time to choose its profile.")
             return
         }
+        val checkingSettingsConnection = page == "settings" && port == null && recoveryUnit == null
         if (
-            page != "waiting" ||
+            (page != "waiting" && !checkingSettingsConnection) ||
                 probing ||
                 !midiReady ||
                 current == null ||
@@ -668,20 +740,24 @@ class Jukebox : Activity() {
         val token = epoch
         probing = true
         lastProbe = SystemClock.elapsedRealtime()
-        if (reconnectUntil == 0L) CabinetSession.connecting()
+        if (reconnectUntil == 0L && !checkingSettingsConnection) CabinetSession.connecting()
         reader.execute {
             val reply = runCatching { instrument.midi.open(current).use(instrument::identify) }
             runOnUiThread {
                 probing = false
                 if (
                     !isDestroyed &&
-                        epoch == token &&
+                        (epoch == token || checkingSettingsConnection && page == "settings") &&
                         instrument.single()?.endpoint == current.endpoint
                 ) {
                     reply
                         .onSuccess {
                             port = current
                             identity = it
+                            if (checkingSettingsConnection) {
+                                CabinetSession.connected()
+                                return@onSuccess
+                            }
                             val returning = returningProfile?.takeIf { _ ->
                                 SystemClock.elapsedRealtime() < reconnectUntil && it.matchesProduct(returningProduct)
                             }
@@ -699,7 +775,7 @@ class Jukebox : Activity() {
                             }
                         }
                         .onFailure {
-                            if (reconnectProgress != null) return@onFailure
+                            if (checkingSettingsConnection || reconnectProgress != null) return@onFailure
                             if (returningProfile == null) ErrorLog.record(this, "USB MIDI", "identifying the FM-1", it,
                                 "USB %04x:%04x".format(current.usb.vendorId, current.usb.productId))
                             waiting((it.message ?: "FM-1 identity unavailable.") +
@@ -714,7 +790,7 @@ class Jukebox : Activity() {
     private fun openRecovery() {
         val device = instrument.recoveryDevice() ?: return waiting()
         if (loadShelf() == null) return waiting()
-        base("busy", "choose device")
+        base("busy", "device profiles")
         CabinetSession.connecting()
         readPage({
             val flash = instrument.openRecovery(device) {}
@@ -741,7 +817,7 @@ class Jukebox : Activity() {
                 "USB %04x:%04x".format(device.vendorId, device.productId))
             failedAttachment = device.deviceId
             CabinetSession.disconnected()
-            base("recoveryError", "choose device")
+            base("recoveryError", "device profiles")
             body.addView(text(failure.message ?: "Couldn’t identify the connected device.", 16, grey))
             action("retry") { openRecovery() }
         }) { unit ->
@@ -762,7 +838,7 @@ class Jukebox : Activity() {
 
     private fun selectRecoveryProfile(p: Profile) {
         val unit = requireNotNull(recoveryUnit)
-        AlertDialog.Builder(this).setTitle("Pair this unit with ${p.dir.name}?")
+        AlertDialog.Builder(uiContext).setTitle("Pair this unit with ${p.dir.name}?")
             .setMessage("Physical unit ID: ${unit.info.uid}")
             .setNegativeButton("cancel", null)
             .setPositiveButton("pair") { _, _ -> guarded {
@@ -800,7 +876,7 @@ class Jukebox : Activity() {
             }
             return
         }
-        librarySetupDialog = AlertDialog.Builder(this)
+        librarySetupDialog = AlertDialog.Builder(uiContext)
             .setTitle("Set up your jukebox library")
             .setMessage(librarySetupError ?: (
                 "Backups and firmware downloads are saved in $LIBRARY_PATH for safekeeping and restoring elsewhere. " +
@@ -862,6 +938,8 @@ class Jukebox : Activity() {
             prefs.edit().putString("root", uri.toString()).remove("libraryGuide").commit()
             returningProfile = null
             shelf = next
+            deviceListSnapshot = null
+            pendingProfileError = null
             refreshCatalog(uri)
             profile = null
             recordSession = null
@@ -886,6 +964,23 @@ class Jukebox : Activity() {
             "settings",
             { if (port == null && recoveryUnit == null) waiting() else if (profile != null) records() else deviceList() },
         )
+        addHeadingAction(ImageButton(uiContext).apply {
+            setImageResource(if (nightMode) R.drawable.theme_sun else R.drawable.theme_moon)
+            setColorFilter(colors.themeIcon)
+            scaleType = ImageView.ScaleType.CENTER
+            contentDescription = if (nightMode) "Switch to light mode" else "Switch to dark mode"
+            tooltipText = contentDescription
+            background = android.graphics.drawable.InsetDrawable(
+                android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(colors.keyPressed),
+                    raisedCircle(),
+                    null,
+                ),
+                dp(2),
+            )
+            setPadding(0, 0, 0, dp(3))
+            setOnClickListener { guarded(::toggleNightMode) }
+        })
         body.addView(text("jukebox v${BuildConfig.VERSION_NAME}", 14, grey))
         settingsSpace()
         val path = prefs.getString("root", null)?.let { libraryLocation(Uri.parse(it)) } ?: LIBRARY_PATH
@@ -900,7 +995,7 @@ class Jukebox : Activity() {
         action("error log") {
             val report = ErrorLog.latest(this)
             if (report == null) notice("No errors recorded yet.")
-            else AlertDialog.Builder(this).setTitle("most recent error").setMessage(report)
+            else AlertDialog.Builder(uiContext).setTitle("most recent error").setMessage(report)
                 .setNegativeButton("close",null).setPositiveButton("copy"){ _,_ ->
                     getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(
                         android.content.ClipData.newPlainText("jukebox error log",report))
@@ -922,6 +1017,25 @@ class Jukebox : Activity() {
         }
     }
 
+    private fun toggleNightMode() {
+        val scrollY = (body.parent as ScrollView).scrollY
+        val now = SystemClock.uptimeMillis()
+        nightMode = !nightMode
+        prefs.edit().putBoolean("nightMode", nightMode).apply()
+        applySystemBarPalette()
+        if (nightMode) {
+            nightShutdown = CabinetSession.motion.standbyTransition(now)
+        } else {
+            nightShutdown = null
+            val midiAttached = port?.let { instrument.single()?.endpoint == it.endpoint } == true
+            val recoveryAttached = recoveryUnit?.let { instrument.recoveryStillAttached(it.attachment) } == true
+            CabinetSession.motion.resumeFromStandby(now, midiAttached || recoveryAttached)
+        }
+        settings()
+        val scroll = body.parent as ScrollView
+        scroll.post { scroll.scrollTo(0, scrollY) }
+    }
+
     private fun settingsSpace() {
         body.addView(Space(this), LinearLayout.LayoutParams(-1, dp(12)))
     }
@@ -934,7 +1048,7 @@ class Jukebox : Activity() {
             selected == null -> notice("Select a device profile, then try again.")
             else -> {
                 val token = epoch
-                AlertDialog.Builder(this)
+                AlertDialog.Builder(uiContext)
                     .setTitle("Install m-bootloader 2.4 on ${selected.dir.name}?")
                     .setNegativeButton("cancel", null)
                     .setPositiveButton("proceed") { _, _ ->
@@ -956,9 +1070,9 @@ class Jukebox : Activity() {
 
     private fun deviceList() {
         profile = null
-        base("devices", "choose device")
-        val store = runCatching { loadShelf() }.getOrNull()
-        if (store == null) {
+        base("devices", "device profiles")
+        val root = prefs.getString("root", null)
+        if (root == null) {
             body.addView(
                 text(
                     "Choose or create Downloads/jukebox to store your records and firmware.",
@@ -969,47 +1083,149 @@ class Jukebox : Activity() {
             action("choose library folder") { chooseFolder() }
             return
         }
-        profileRows(store, recoveryUnit?.info)
+        val indicator = refreshIndicator()
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(list)
+        val scroll = body.parent as ScrollView
+        var displayed: DeviceListSnapshot? = null
+        onProfilesUpdated = {
+            indicator.visibility = if (checkingProfiles || copyingProfile) View.VISIBLE else View.GONE
+            val snapshot = deviceListSnapshot?.takeIf { it.root == root }
+            if (snapshot != null && snapshot !== displayed) {
+                val offset = scroll.scrollY
+                displayed = snapshot
+                shelf = snapshot.store
+                list.removeAllViews()
+                guarded { profileRows(snapshot.store, recoveryUnit?.info, snapshot.rows, list) }
+                if (offset > 0) list.post { scroll.scrollTo(0, offset) }
+            } else if (snapshot == null && !checkingProfiles && !copyingProfile && list.childCount == 0) {
+                list.addView(button("choose library folder") { chooseFolder() })
+            }
+            showProfileError()
+        }
+        if (copyingProfile) onProfilesUpdated?.invoke() else refreshProfiles(root)
     }
 
-    private fun profileRows(store: Shelf, info: DeviceDiagnostics?) {
-        val known = info?.let(store::profileFor)
+    private fun readDeviceList(root: String, store: Shelf = Shelf(applicationContext, Uri.parse(root))) =
+        DeviceListSnapshot(root, store, store.profiles().map { profile ->
+            DeviceRow(profile, profile.dir.name ?: "profile", art.device(store, profile), store.boundUid(profile))
+        })
+
+    private fun updateCachedProfile(oldUri: Uri?, updated: DeviceRow? = null) {
+        val snapshot = deviceListSnapshot ?: return
+        if (snapshot.root != prefs.getString("root", null)) return
+        val index = snapshot.rows.indexOfFirst {
+            it.profile.dir.uri == oldUri || it.profile.dir.uri == updated?.profile?.dir?.uri
+        }
+        val rows = snapshot.rows.toMutableList()
+        if (index >= 0) {
+            if (updated == null) rows.removeAt(index) else rows[index] = updated
+        } else if (updated != null) rows.add(updated)
+        deviceListSnapshot = snapshot.copy(rows = rows)
+    }
+
+    private fun refreshProfiles(root: String) {
+        val request = ++deviceListRequest
+        checkingProfiles = true
+        onProfilesUpdated?.invoke()
+        profileReader.execute {
+            val result = runCatching { readDeviceList(root) }
+            runOnUiThread {
+                if (isDestroyed || request != deviceListRequest || prefs.getString("root", null) != root) return@runOnUiThread
+                checkingProfiles = false
+                result.onSuccess { deviceListSnapshot = it }
+                    .onFailure { pendingProfileError = "Couldn’t load profiles" to (it.message ?: "Library unavailable.") }
+                onProfilesUpdated?.invoke()
+            }
+        }
+    }
+
+    private fun showProfileError() {
+        if (!resumed || page != "devices") return
+        val (title, message) = pendingProfileError ?: return
+        pendingProfileError = null
+        AlertDialog.Builder(uiContext).setTitle(title).setMessage(message).setPositiveButton("OK", null).show()
+    }
+
+    private fun copyProfile(store: Shelf, source: Profile, name: String, chip: String, icon: Int) {
+        if (copyingProfile) error("A profile copy is already in progress.")
+        val root = requireNotNull(prefs.getString("root", null))
+        val sourceName = source.dir.name ?: "profile"
+        copyingProfile = true
+        checkingProfiles = false
+        deviceListRequest++
+        deviceList()
+        profileReader.execute {
+            val copy = runCatching { store.duplicateProfile(source, name, chip, LibraryArt.deviceNames[icon]) }
+            val refreshed = copy.getOrNull()?.let { runCatching { readDeviceList(root, store) } }
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                copyingProfile = false
+                val currentRoot = prefs.getString("root", null)
+                if (currentRoot != root) {
+                    if (page == "devices" && currentRoot != null) refreshProfiles(currentRoot)
+                    return@runOnUiThread
+                }
+                copy.onFailure {
+                    pendingProfileError = "Couldn’t duplicate $sourceName" to
+                        (it.message ?: "Could not finish copying the profile.")
+                }
+                refreshed?.onSuccess { deviceListSnapshot = it }?.onFailure {
+                    val created = copy.getOrThrow()
+                    val row = DeviceRow(created, created.dir.name ?: name, icon, null)
+                    val previous = deviceListSnapshot?.takeIf { it.root == root }
+                    deviceListSnapshot = DeviceListSnapshot(root, store, previous?.rows.orEmpty() + row)
+                    pendingProfileError = "Couldn’t refresh profiles" to (it.message ?: "Library unavailable.")
+                }
+                onProfilesUpdated?.invoke()
+            }
+        }
+    }
+
+    private fun profileRows(store: Shelf, info: DeviceDiagnostics?, profiles: List<DeviceRow>, host: LinearLayout) {
+        val matches = if (info == null) emptyList() else profiles.filter { it.uid == requireNotNull(info.uid) }
+        check(matches.size <= 1) { "Multiple profiles are paired with this unit." }
+        val known = matches.singleOrNull()
         val chip = info?.let { ChipDetector.classify(it.flashId).name.lowercase() }
-        body.addView(button("+ new device") { newDevice(null) }.apply { isEnabled = known == null })
-        store.profiles().forEach { p ->
-            val matched = known != null && known.dir.uri == p.dir.uri
+        host.addView(button("+ new profile") { newDevice(null) }.apply { isEnabled = known == null })
+        profiles.forEach { entry ->
+            val p = entry.profile
+            val matched = known === entry
             val selectable = info == null || matched ||
-                (known == null && store.boundUid(p) == null && (p.chip == "unknown" || p.chip == chip))
+                (known == null && entry.uid == null && (p.chip == "unknown" || p.chip == chip))
             val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-            val label = (p.dir.name ?: "device") + if (matched) "  ·  connected" else ""
+            val label = entry.name + if (matched) "  ·  connected" else ""
             row.addView(button(label) {
                 when {
                     p.chip == "unknown" -> newDevice(p)
                     info != null && !matched -> selectRecoveryProfile(p)
                     else -> { store.selectProfile(p); profile = p; records() }
                 }
-            }.withArt(LibraryArt.devices[art.device(store, p)], 58, 39).apply {
+            }.withArt(LibraryArt.devices[entry.icon], 58, 39).apply {
                 isEnabled = selectable
                 if (!selectable) alpha = 0.45f
             }, LinearLayout.LayoutParams(0,-2,1f))
-            row.addView(button("⋯") { deviceMenu(p) }.apply { contentDescription = "Device options for ${p.dir.name}" })
-            libraryCard(row)
+            row.addView(button("⋯") { deviceMenu(p) }.apply { contentDescription = "Device options for ${entry.name}" })
+            libraryCard(row, parent = host)
         }
     }
 
     private fun deviceMenu(p: Profile) {
-        AlertDialog.Builder(this).setTitle(p.dir.name).setItems(arrayOf("edit","device icon","delete")) { _, option ->
+        AlertDialog.Builder(uiContext).setTitle(p.dir.name)
+            .setItems(arrayOf("edit", "device icon", "duplicate", "delete")) { _, option ->
             if (option == 0) newDevice(p)
             else if (option == 1) {
                 val store = shelf!!
                 pickArt("device icon", LibraryArt.deviceNames, LibraryArt.devices, art.device(store, p)) {
                     guarded {
                         store.saveDeviceArt(p, LibraryArt.deviceNames[it])
+                        updateCachedProfile(p.dir.uri, DeviceRow(p, p.dir.name ?: "profile", it, store.boundUid(p)))
                         deviceList()
                     }
                 }
             }
-            else AlertDialog.Builder(this).setTitle("Delete ${p.dir.name}?")
+            else if (option == 2) newDevice(p, duplicate = true)
+            else AlertDialog.Builder(uiContext).setTitle("Delete ${p.dir.name}?")
                 .setMessage("This permanently deletes this device profile, its records, and every backup and file in its folder. Offline firmware installers are kept.")
                 .setNegativeButton("cancel",null).setPositiveButton("delete") { _,_ ->
                     guarded {
@@ -1017,6 +1233,7 @@ class Jukebox : Activity() {
                         val key = p.dir.uri.toString()
                         val listKey = recordListKey(store, p)
                         store.deleteProfile(p)
+                        updateCachedProfile(Uri.parse(key))
                         if (recordSession?.key == listKey) recordSession = null
                         recordListCache.forget(listKey)
                         art.removeDevice(key)
@@ -1026,11 +1243,16 @@ class Jukebox : Activity() {
         }.show()
     }
 
-    private fun newDevice(existing: Profile?) {
-        base("newdevice", if (existing == null) "new device" else "edit device", ::deviceList)
+    private fun newDevice(existing: Profile?, duplicate: Boolean = false) {
+        val title = when {
+            duplicate -> "duplicate profile"
+            existing != null -> "edit profile"
+            else -> "new profile"
+        }
+        base("newdevice", title, ::deviceList)
         val name =
-            EditText(this).apply {
-                hint = "device name"
+            EditText(uiContext).apply {
+                hint = "profile name"
                 setSingleLine()
                 setText(existing?.dir?.name)
             }
@@ -1038,7 +1260,7 @@ class Jukebox : Activity() {
         body.addView(text("flash chip", 17))
         val choices = RadioGroup(this)
         for (label in listOf("old", "new")) choices.addView(
-            RadioButton(this).apply {
+            RadioButton(uiContext).apply {
                 id = View.generateViewId()
                 text = label
             }
@@ -1064,16 +1286,26 @@ class Jukebox : Activity() {
         }
         updateIconPreview()
         body.addView(iconPicker, LinearLayout.LayoutParams(-1, -2))
-        action(if (existing != null) "save changes" else if (recoveryUnit == null) "create device" else "create and pair") {
+        val label = when {
+            duplicate -> "create profile"
+            existing != null -> "save changes"
+            recoveryUnit != null -> "create and pair"
+            else -> "create profile"
+        }
+        action(label) {
             val chip =
                 choices.findViewById<RadioButton>(choices.checkedRadioButtonId)?.text?.toString()
                     ?: error("Choose old or new.")
-            if (existing == null) {
+            if (duplicate) {
+                copyProfile(requireNotNull(shelf), requireNotNull(existing), validName(name.text.toString()),
+                    chip, selectedIcon)
+            } else if (existing == null) {
                 val unit = recoveryUnit
                 if (unit != null) check(instrument.recoveryDevice()?.deviceId == unit.attachment) { "Device disconnected." }
                 val created = shelf!!.profile(name.text.toString(), chip, LibraryArt.deviceNames[selectedIcon])
                 if (unit != null) shelf!!.bind(created, unit.info)
                 shelf!!.selectProfile(created)
+                updateCachedProfile(null, DeviceRow(created, created.dir.name ?: "profile", selectedIcon, unit?.info?.uid))
                 profile = created
                 records()
             } else {
@@ -1081,6 +1313,8 @@ class Jukebox : Activity() {
                 val oldKey = existing.dir.uri.toString()
                 val oldListKey = recordListKey(store, existing)
                 val edited = store.editProfile(existing, name.text.toString(), chip, LibraryArt.deviceNames[selectedIcon])
+                updateCachedProfile(Uri.parse(oldKey), DeviceRow(edited, edited.dir.name ?: "profile", selectedIcon,
+                    store.boundUid(edited)))
                 if (recordSession?.key == oldListKey) recordSession = null
                 if (edited.dir.uri.toString() != oldKey) recordListCache.forget(oldListKey)
                 art.moveDevice(oldKey, edited.dir.uri.toString())
@@ -1097,6 +1331,7 @@ class Jukebox : Activity() {
     private fun records(revealId: String? = null, changed: Boolean = false) {
         val p = profile ?: return deviceList()
         base("records", p.dir.name ?: "records", ::deviceList)
+        val indicator = refreshIndicator()
         val store = shelf!!
         val inspected = recoveryUnit
         if (inspected != null) body.addView(text("recovery mode", 14, grey))
@@ -1113,6 +1348,7 @@ class Jukebox : Activity() {
         var ready = session?.entries
         var requested: Pair<String, Boolean>? = null
         var opening = false
+        var refreshed = false
 
         fun showRecord(record: Record, active: Boolean, options: Boolean) {
             if (options) menu(record, active)
@@ -1168,7 +1404,12 @@ class Jukebox : Activity() {
                 val sleeve = LibraryArt.sleeveNames.indexOf(item.sleeve).coerceAtLeast(0)
                 row.addView(
                     button(label) { openRow(item.id, false) }
-                        .withArt(LibraryArt.sleeves[sleeve], 55, 44),
+                        .withArt(LibraryArt.sleeves[sleeve], 55, 44).apply {
+                            if (nightMode && item.onDevice) text = SpannableString(label).apply {
+                                setSpan(ForegroundColorSpan(colors.accent), item.name.length, length,
+                                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            }
+                        },
                     LinearLayout.LayoutParams(0, -2, 1f),
                 )
                 row.addView(button("⋯") { openRow(item.id, true) }
@@ -1185,33 +1426,48 @@ class Jukebox : Activity() {
             }
         }
 
-        if (cached != null) render(cached)
+        if (cached != null) {
+            render(cached)
+            if (session == null && inspected == null && connected != null) {
+                readPage({ store.activeMidiRecord(p, connected) }, statusText = null,
+                    executor = recordSelectionReader, failed = {}) { active ->
+                    if (!refreshed && active != null && cached.any { it.id == active }) {
+                        render(cached.map { it.copy(onDevice = it.id == active) }.sortedByDescending { it.onDevice })
+                    }
+                }
+            }
+        }
         var refreshing = false
         var firstLoad = true
         refreshRecordRows = refresh@{
             if (refreshing) return@refresh
             refreshing = true
+            indicator.visibility = View.VISIBLE
             val reveal = revealId.takeIf { firstLoad }
             firstLoad = false
             readPage({
-                val (activeId, entries) = store.recordListing(p, connected, inspected?.imageHash)
-                val sleeves = art.sleeves(store, entries.map { it.first })
+                val scan = RecordLibraryScan(store, recordMetadataCache)
+                val (activeId, entries) = store.recordListing(p, connected, inspected?.imageHash, scan)
+                val sleeves = art.sleeves(store, entries.map { it.first }, scan)
                 val active = entries.firstOrNull { it.first.id == activeId }?.first
-                val currentDetail = active?.let { store.activeRecordDetail(p, it, inspected?.imageHash) }
+                val currentDetail = active?.let { store.activeRecordDetail(p, it, inspected?.imageHash, scan) }
                 val rows = entries.map { (record, latest) ->
                     val onDevice = record.id == activeId
                     val detail = currentDetail?.takeIf { onDevice } ?: latest?.let { it.label to it.time }
-                    RecordListRow(record.id, record.dir.name.orEmpty(), LibraryArt.sleeveNames[sleeves.getValue(record.id)],
+                    RecordListRow(record.id, scan.name(record), LibraryArt.sleeveNames[sleeves.getValue(record.id)],
                         detail?.first, detail?.second, onDevice)
                 }
                 entries.associate { it.first.id to it.first } to rows
-            }, statusText = if (displayed == null) "Reading library…" else null, failed = {
+            }, statusText = null, failed = {
                 refreshing = false
+                indicator.visibility = View.GONE
                 if (ready == null) ready = emptyMap()
                 requested = null
                 notice(it.message ?: "Library unavailable.")
             }) { (entries, rows) ->
+                refreshed = true
                 refreshing = false
+                indicator.visibility = View.GONE
                 refreshRecordSessionOnEntry = false
                 ready = entries
                 recordListCache.save(cacheKey, rows)
@@ -1228,7 +1484,7 @@ class Jukebox : Activity() {
     private fun confirmRecordAction(record: Record, backupOnly: Boolean, proceed: () -> Unit) {
         val token = epoch
         val action = if (backupOnly) "Backup" else "Load"
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(uiContext)
             .setTitle("$action ${record.dir.name}?")
             .setNegativeButton("cancel", null)
             .setPositiveButton("proceed") { _, _ ->
@@ -1271,7 +1527,7 @@ class Jukebox : Activity() {
         if (current) opts += "update firmware"
         opts += "record art"
         opts += "delete record"
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(uiContext)
             .setTitle(r.dir.name)
             .setItems(opts.toTypedArray()) { dialog, i ->
                 guarded {
@@ -1302,13 +1558,14 @@ class Jukebox : Activity() {
                             art.sleeves(shelf!!, listOf(r)).getValue(r.id)) {
                             guarded {
                                 shelf!!.saveRecordArt(r, LibraryArt.sleeveNames[it])
+                                r.dir.findFile("record.json")?.let { file -> recordMetadataCache.invalidate(file.uri) }
                                 records(changed = true)
                             }
                         }
                         "backup history" -> history(r)
                         "update firmware" -> catalog(r)
                         else ->
-                            AlertDialog.Builder(this)
+                            AlertDialog.Builder(uiContext)
                                 .setTitle("Delete “${r.dir.name}”?")
                                 .setMessage(
                                     "This deletes the record and all its backups from your phone. It leaves the firmware on your FM-1 and your offline firmware installers untouched."
@@ -1330,7 +1587,7 @@ class Jukebox : Activity() {
     private fun copyRecordToDevice(record: Record) {
         val store = requireNotNull(shelf)
         val source = requireNotNull(profile)
-        val chooser = AlertDialog.Builder(this).setTitle("Copy ${record.dir.name} to device")
+        val chooser = AlertDialog.Builder(uiContext).setTitle("Copy ${record.dir.name} to device")
         val rows = LinearLayout(chooser.context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(4), dp(16), dp(8))
@@ -1377,7 +1634,7 @@ class Jukebox : Activity() {
     ) {
         val token = epoch
         var submitted = false
-        val dialog = AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(uiContext)
         val input =
             EditText(dialog.context).apply {
                 setSingleLine()
@@ -1484,7 +1741,7 @@ class Jukebox : Activity() {
     }
 
     private fun firmwareFilterDialog(filters: FirmwareFilters, apply: (FirmwareFilters) -> Unit) {
-        val builder = AlertDialog.Builder(this)
+        val builder = AlertDialog.Builder(uiContext)
         val options = LinearLayout(builder.context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(6), dp(20), dp(8))
@@ -1523,9 +1780,10 @@ class Jukebox : Activity() {
         val libraryOnly = state.libraryOnly
         val title = if (libraryOnly) "firmware library" else if (update == null) "new record" else "update firmware"
         base("catalog", title) { if (libraryOnly) waiting() else records() }
+        val indicator = refreshIndicator()
         if (!libraryOnly && update == null) action("from file", ::pickFile)
         val toolbar = LinearLayout(this)
-        val search = EditText(this).apply {
+        val search = EditText(uiContext).apply {
             hint = "search firmware"
             setSingleLine()
             setText(state.query)
@@ -1541,7 +1799,8 @@ class Jukebox : Activity() {
 
         fun render() {
             val all = state.list
-            status.text = if (all == null && catalogLoading) "Reading firmware library…" else state.status
+            indicator.visibility = if (catalogLoading && catalogRoot == store.root.uri) View.VISIBLE else View.GONE
+            status.text = state.status
             status.visibility = if (status.text.isBlank()) View.GONE else View.VISIBLE
             val groups = all.orEmpty().groupBy { it.groupKey }.values
                 .map { it.sortedWith(newestFirmwareFirst) }
@@ -1722,8 +1981,6 @@ class Jukebox : Activity() {
         base("versions", name) { catalog(update, state) }
         val releases = values.displayVersions()
         val selected = releases.first()
-        val heading = body.getChildAt(0) as TextView
-        body.removeViewAt(0)
         val star = ImageButton(this).apply {
             val padding = dp(8)
             setPadding(padding, padding, padding, padding)
@@ -1733,11 +1990,11 @@ class Jukebox : Activity() {
                 null,
                 keyFace(Color.WHITE, 24),
             )
-            setColorFilter(white)
         }
         fun labelStar() {
             val saved = isFavorite(selected)
             star.setImageResource(if (saved) R.drawable.favorite_star_filled else R.drawable.favorite_star)
+            star.setColorFilter(white)
             star.contentDescription = if (saved) "Remove $name from favorites" else "Add $name to favorites"
         }
         labelStar()
@@ -1745,11 +2002,7 @@ class Jukebox : Activity() {
             firmwareFavorites.edit().putBoolean(selected.projectKey, !isFavorite(selected)).apply()
             labelStar()
         }
-        body.addView(LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(heading, LinearLayout.LayoutParams(0, -2, 1f))
-            addView(star, LinearLayout.LayoutParams(dp(48), dp(48)))
-        }, 0)
+        addHeadingAction(star)
         body.addView(text(selected.offlineVersionLabel(), 16, grey))
         val categories = values.flatMap { it.categories }.distinct().mapNotNull(firmwareCategories::get)
         if (categories.isNotEmpty()) body.addView(text(categories.joinToString(" · "), 14, grey).apply {
@@ -1934,7 +2187,7 @@ class Jukebox : Activity() {
         val versions = local.displayVersions()
         val token = epoch
         fun title(release: Release) = "$name ${release.version.ifBlank { "version unknown" }}"
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(uiContext)
             .setTitle("Which offline installer do you want to delete?")
             .setItems(versions.map(::title).toTypedArray()) { _, index ->
                 if (epoch != token) return@setItems
@@ -1942,7 +2195,7 @@ class Jukebox : Activity() {
                 val copies = local.filter {
                     it.hash == chosen.hash || (chosen.versionKey.isNotEmpty() && it.versionKey == chosen.versionKey)
                 }
-                AlertDialog.Builder(this)
+                AlertDialog.Builder(uiContext)
                     .setTitle("Delete the offline installer for ${title(chosen)}?")
                     .setMessage("This removes the installer and all its associated files. Your records and backups will stay intact.")
                     .setNegativeButton("cancel", null)
@@ -2039,8 +2292,8 @@ class Jukebox : Activity() {
                 "waiting" -> if (reconnectProgress != null) moveTaskToBack(true) else super.onBackPressed()
                 "history" -> records()
                 "catalog", "versions", "previousVersions", "fileImport" -> pageBack?.invoke()
-                "records",
-                "newdevice" -> deviceList()
+                "records" -> deviceList()
+                "newdevice" -> pageBack?.invoke()
                 "settings" ->
                     if (port == null && recoveryUnit == null) waiting()
                     else if (profile != null) records() else deviceList()

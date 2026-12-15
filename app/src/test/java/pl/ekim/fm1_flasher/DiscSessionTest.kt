@@ -81,13 +81,65 @@ class DiscSessionTest {
         assertEquals(CabinetFrame(CabinetClip.SPIN, RecordColor.ORANGE, 0), motion.sample(34040).first)
     }
 
+    @Test fun returningToLightModeRunsTheIntroWithTheCurrentRecord() {
+        val motion = CabinetMotion(RecordColor.BLUE)
+        motion.connected(0)
+        motion.backupVerified(4000, backup)
+        motion.flashVerified(6000)
+        val changedTheme = 10000L
+        motion.resumeFromStandby(changedTheme, connected = true)
+        assertEquals(CabinetFrame(CabinetClip.LIGHTS_ON, null, 0), motion.sample(changedTheme).first)
+        assertEquals(
+            CabinetFrame(CabinetClip.LOAD, RecordColor.ORANGE, 0),
+            motion.sample(changedTheme + CabinetClip.LIGHTS_ON.duration).first,
+        )
+        assertEquals(
+            CabinetFrame(CabinetClip.SPIN, RecordColor.ORANGE, 0),
+            motion.sample(changedTheme + intro).first,
+        )
+    }
+
+    @Test fun darkModeUnloadsAndFlickersOutWhileTheLiveTimelineKeepsItsState() {
+        val motion = CabinetMotion(RecordColor.BLUE)
+        motion.connected(0)
+        val now = 4000L
+        val transition = motion.standbyTransition(now)
+        assertEquals(CabinetFrame(CabinetClip.UNLOAD, RecordColor.BLUE, 0), transition.sample(now).first)
+        assertEquals(CabinetClip.SPIN, motion.sample(now).first.clip)
+
+        val lightsOut = now + CabinetClip.UNLOAD.duration
+        assertEquals(CabinetFrame(CabinetClip.LIGHTS_OUT, null, 0), transition.sample(lightsOut).first)
+        motion.backupVerified(now + 100, backup)
+        motion.flashVerified(now + 300)
+        val idle = lightsOut + CabinetClip.LIGHTS_OUT.duration
+        assertEquals(CabinetFrame(CabinetClip.WAITING, null, 0) to false, transition.sample(idle))
+        assertEquals(CabinetFrame(CabinetClip.WAITING, null, 0) to false, transition.sample(12000))
+        assertEquals(RecordColor.ORANGE, motion.sample(12000).first.color)
+    }
+
+    @Test fun darkModeLeavesAnAlreadyOffCabinetInStandby() {
+        val motion = CabinetMotion(RecordColor.BLUE)
+        val transition = motion.standbyTransition(4000)
+        assertEquals(CabinetFrame(CabinetClip.WAITING, null, 0) to false, transition.sample(4000))
+    }
+
+    @Test fun returningToLightModeWithoutADeviceStaysInStandby() {
+        val motion = CabinetMotion(RecordColor.BLUE)
+        motion.connected(0)
+        motion.resumeFromStandby(10000, connected = false)
+        assertEquals(CabinetFrame(CabinetClip.WAITING, null, 0) to false, motion.sample(15000))
+        motion.connected(20000)
+        assertEquals(CabinetClip.LIGHTS_ON, motion.sample(20000).first.clip)
+        assertEquals(CabinetFrame(CabinetClip.SPIN, RecordColor.BLUE, 0), motion.sample(20000 + intro).first)
+    }
+
     @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun cabinetAssetsRenderAcrossViewsWithTheArchLitDuringStandby() {
         val motion = CabinetMotion(RecordColor.BLUE)
         val context = RuntimeEnvironment.getApplication()
-        fun render(): Bitmap {
+        fun render(lightsOff: Boolean = false): Bitmap {
             val frame = Bitmap.createBitmap(390, 150, Bitmap.Config.ARGB_8888)
-            CabinetView(context, motion).apply {
+            CabinetView(context, motion, lightsOff).apply {
                 layout(0, 0, 390, 150)
                 draw(Canvas(frame))
             }
@@ -100,6 +152,13 @@ class DiscSessionTest {
         val playing = render()
         assertEquals(waiting.getPixel(5, 20), playing.getPixel(5, 20))
         assertNotEquals(waiting.getPixel(242, 117), playing.getPixel(242, 117))
+        assertTrue(waiting.sameAs(render(lightsOff = true)))
+        motion.backupVerified(SystemClock.uptimeMillis(), backup)
+        ShadowSystemClock.advanceBy(Duration.ofMillis(500))
+        assertTrue(waiting.sameAs(render(lightsOff = true)))
+        motion.flashVerified(SystemClock.uptimeMillis())
+        ShadowSystemClock.advanceBy(Duration.ofMillis(2000))
+        assertTrue(waiting.sameAs(render(lightsOff = true)))
     }
 
     @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)

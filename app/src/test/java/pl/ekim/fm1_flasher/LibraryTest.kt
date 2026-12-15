@@ -52,12 +52,17 @@ class LibraryTest {
                 .apply { isAccessible = true }
             records.invoke(activity, null, false)
             assertNotNull(visibleText("Cached record"))
-            assertNull(visibleText("Cached record  ·  on device"))
+            assertEquals(android.view.View.VISIBLE, visibleText("refreshing…")?.visibility)
+            val selection = field("recordSelectionReader").get(activity) as java.util.concurrent.ExecutorService
+            selection.submit {}.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertNotNull(visibleText("Cached record  ·  on device"))
             assertNull(visibleText("Reading library…"))
             release.countDown()
             reader.submit {}.get(5, java.util.concurrent.TimeUnit.SECONDS)
             org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
             assertNotNull(visibleText("Renamed record  ·  on device"))
+            assertFalse(visibleText("refreshing…")?.visibility == android.view.View.VISIBLE)
             assertNull(visibleText("Cached record"))
             assertEquals("Renamed record", RecordListCache(activity).read(key)?.single()?.name)
 
@@ -348,6 +353,80 @@ class LibraryTest {
     }
 
     @Test
+    fun duplicateDeviceCopiesIndependentPortableRecordsAndUsesTheEditedSettings() {
+        val store = library()
+        val source = store.profile("Pink", "old", "purple")
+        store.profile("pink 2", "old")
+        val info = DeviceDiagnostics(0x856014L, 0x980f, FlashLayout.SIZE, "0011223344556677")
+        store.bind(source, info)
+        val record = store.create(source, "Live Beats")
+        store.create(source, "Empty")
+        store.saveRecordArt(record, "stairway")
+        store.setActiveLink(source, org.json.JSONObject().put("unit id", info.uid).put("id", record.id))
+        for (version in 1..2) {
+            val image = ByteArray(FlashLayout.SIZE).also { it[0] = version.toByte() }
+            store.save(record, image, info, "Felucca v$version", "FM-1_91$version", "Felucca")
+        }
+
+        val copy = store.duplicateProfile(source, "Pink", "new", "supercolor")
+        assertEquals("Pink 3", copy.dir.name)
+        assertEquals("new", copy.chip)
+        assertEquals("supercolor", store.deviceArt(copy))
+        assertNull(store.boundUid(copy))
+        assertNull(store.activeLink(copy))
+        assertEquals(info.uid, store.boundUid(source))
+        assertEquals(record.id, store.activeLink(source)?.optString("id"))
+        assertEquals("purple", store.deviceArt(source))
+        assertEquals(listOf("Empty", "Live Beats"), store.records(copy).map { it.dir.name })
+        val copiedRecord = store.records(copy).last()
+        assertNotEquals(record.id, copiedRecord.id)
+        assertEquals("stairway", store.recordArt(copiedRecord))
+        assertTrue(store.allowsCrossDeviceLoad(copiedRecord))
+        assertEquals(2, store.history(copiedRecord).size)
+        for ((original, copied) in store.history(record).zip(store.history(copiedRecord))) {
+            assertEquals(original.time, copied.time)
+            assertEquals(original.info.toString(), copied.info.toString())
+            assertArrayEquals(store.readSave(original), store.readSave(copied))
+        }
+        store.deleteProfile(copy)
+        assertEquals(2, store.history(record).size)
+    }
+
+    @Test
+    fun duplicateDeviceCopiesABackupAsIsAndRestoreStillVerifiesIt() {
+        val store = library()
+        val source = store.profile("Pink", "old")
+        store.create(source, "Empty")
+        val record = store.create(source, "Zebra")
+        val info = DeviceDiagnostics(0x856014L, 0x980f, FlashLayout.SIZE, "0011223344556677")
+        val save = store.save(record, ByteArray(FlashLayout.SIZE), info, "Firmware", "FM-1_015", "Stock")
+        File(requireNotNull(save.file.uri.path)).writeBytes(byteArrayOf(0))
+
+        val copied = store.duplicateProfile(source, "Pink", "old", "purple")
+        val copiedBackup = store.history(store.records(copied).last()).single()
+        assertArrayEquals(byteArrayOf(0), store.bytes(copiedBackup.file))
+        assertThrows(IllegalArgumentException::class.java) { store.readSave(copiedBackup) }
+        assertTrue(save.file.exists())
+    }
+
+    @Test
+    fun recordScanRereadsChangedBackupMetadataAndKeepsItsDisplayOrdering() {
+        val store = library()
+        val profile = store.profile("Pink", "old")
+        val record = store.create(profile, "Live Beats")
+        val info = DeviceDiagnostics(0x856014L, 0x980f, FlashLayout.SIZE, "0011223344556677")
+        val old = store.save(record, ByteArray(FlashLayout.SIZE), info, "First", "FM-1_015", "Stock")
+        store.save(record, ByteArray(FlashLayout.SIZE).also { it[0] = 1 }, info, "Second", "FM-1_015", "Stock")
+        val cache = RecordMetadataCache()
+        fun newest() = store.recordListing(profile, null, scan = RecordLibraryScan(store, cache)).second.single().second
+        assertEquals("Second", newest()?.label)
+        val basename = requireNotNull(old.file.name).substringBeforeLast('.')
+        val sidecar = File(requireNotNull(record.dir.uri.path), "$basename.json")
+        sidecar.writeText(old.info.put("captured", old.time + 10000).put("firmware name", "Retitled").toString())
+        assertEquals("Retitled", newest()?.label)
+    }
+
+    @Test
     fun duplicateOfADamagedBackupNeverExposesAnIncompleteRecord() {
         val shelf = library()
         val profile = shelf.profile("device", "new")
@@ -611,8 +690,14 @@ class LibraryTest {
         fun rows(connected: DeviceDiagnostics?): List<Pair<String, Boolean>> {
             val controller = Robolectric.buildActivity(Jukebox::class.java).setup()
             val activity = controller.get()
-            Jukebox::class.java.getDeclaredMethod("profileRows", Shelf::class.java, DeviceDiagnostics::class.java)
-                .apply { isAccessible = true }.invoke(activity, store, connected)
+            val snapshot = Jukebox::class.java.getDeclaredMethod("readDeviceList", String::class.java, Shelf::class.java)
+                .apply { isAccessible = true }.invoke(activity, store.root.uri.toString(), store)
+            val profiles = snapshot.javaClass.getDeclaredMethod("getRows").apply { isAccessible = true }.invoke(snapshot)
+            val body = Jukebox::class.java.getDeclaredField("body").apply { isAccessible = true }
+                .get(activity) as android.widget.LinearLayout
+            Jukebox::class.java.getDeclaredMethod("profileRows", Shelf::class.java, DeviceDiagnostics::class.java,
+                List::class.java, android.widget.LinearLayout::class.java)
+                .apply { isAccessible = true }.invoke(activity, store, connected, profiles, body)
             fun collect(v: android.view.View): List<Pair<String, Boolean>> = when (v) {
                 is android.widget.Button -> listOf(v.text.toString() to v.isEnabled)
                 is android.view.ViewGroup -> (0 until v.childCount).flatMap { collect(v.getChildAt(it)) }
@@ -623,12 +708,12 @@ class LibraryTest {
             return result
         }
         val paired = rows(info)
-        assertEquals("+ new device" to false, paired.first())
+        assertEquals("+ new profile" to false, paired.first())
         assertTrue("pink  ·  connected" to true in paired)
         assertTrue("blue" to false in paired)
         assertEquals(2, paired.count { it.first == "⋯" && it.second })
         val unpaired = rows(info.copy(uid = "fedcba9876543210", flashId = 0x856014))
-        assertTrue("+ new device" to true in unpaired)
+        assertTrue("+ new profile" to true in unpaired)
         assertTrue("blue" to true in unpaired)
         assertTrue("pink" to false in unpaired)
         val normal = rows(null)
@@ -1140,6 +1225,33 @@ class LibraryTest {
             assertEquals(offset, rowPosition(23) - scroll().scrollY)
         } finally {
             controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun screenOnFlagAppliesOnlyDuringTheActiveTransfer() {
+        val running = Transfer::class.java.getDeclaredField("running").apply { isAccessible = true }
+        Robolectric.buildActivity(Jukebox::class.java).setup().use { controller ->
+            val activity = controller.get()
+            activity.getSharedPreferences("jukebox", 0).edit().putString("root", library().root.uri.toString()).commit()
+            val reconnectUntil = Jukebox::class.java.getDeclaredField("reconnectUntil").apply { isAccessible = true }
+            val poll = Jukebox::class.java.getDeclaredMethod("poll").apply { isAccessible = true }
+            val flag = android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+            fun keepsScreenOn() = (activity.window.attributes.flags and flag) != 0
+            try {
+                poll.invoke(activity)
+                assertFalse(keepsScreenOn())
+                running.setBoolean(Transfer, true)
+                poll.invoke(activity)
+                assertTrue(keepsScreenOn())
+                running.setBoolean(Transfer, false)
+                reconnectUntil.setLong(activity, android.os.SystemClock.elapsedRealtime() + 5000)
+                poll.invoke(activity)
+                assertFalse(keepsScreenOn())
+                assertTrue(reconnectUntil.getLong(activity) > 0)
+            } finally {
+                running.setBoolean(Transfer, false)
+            }
         }
     }
 

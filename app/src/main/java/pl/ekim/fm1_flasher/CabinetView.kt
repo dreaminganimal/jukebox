@@ -17,6 +17,7 @@ import kotlin.math.min
 internal class CabinetView(
     ctx: Context,
     private val motion: CabinetMotion = CabinetSession.motion,
+    private val lightsOff: Boolean = false,
 ) : View(ctx) {
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val source = Rect()
@@ -42,11 +43,16 @@ internal class CabinetView(
     }
 
     override fun onDraw(canvas: Canvas) {
-        val (frame, moving) = motion.sample(SystemClock.uptimeMillis(), ValueAnimator.areAnimatorsEnabled())
         val scale = min(width.toFloat() / WIDTH, height.toFloat() / HEIGHT)
         val left = (width - scale * WIDTH) / 2
         dest.set(left, 0f, left + scale * WIDTH, scale * HEIGHT)
 
+        if (lightsOff) {
+            canvas.drawBitmap(image("waiting"), null, dest, paint)
+            return
+        }
+
+        val (frame, moving) = motion.sample(SystemClock.uptimeMillis(), ValueAnimator.areAnimatorsEnabled())
         val bitmap = when (frame.clip) {
             CabinetClip.WAITING -> image("waiting")
             CabinetClip.EMPTY -> image("empty")

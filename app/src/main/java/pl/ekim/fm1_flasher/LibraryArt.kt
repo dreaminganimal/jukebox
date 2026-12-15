@@ -42,8 +42,8 @@ internal class LibraryArt(ctx: Context) {
         }
     }
 
-    fun sleeves(store: Shelf, records: List<Record>): Map<String, Int> {
-        val saved = records.associateWith { store.recordArt(it) }
+    fun sleeves(store: Shelf, records: List<Record>, scan: RecordLibraryScan? = null): Map<String, Int> {
+        val saved = records.associateWith { store.recordArt(it, scan) }
         val unused = (sleeveNames.indices.toSet() - saved.values.map { sleeveNames.indexOf(it) }.toSet())
             .shuffled().toMutableList()
         return saved.map { (record, id) ->

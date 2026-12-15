@@ -88,6 +88,27 @@ internal class CabinetMotion(initial: RecordColor) {
     }
 
     @Synchronized
+    fun standbyTransition(now: Long): CabinetMotion {
+        trim(now)
+        // Finish the visible sequence without subscribing to future USB or flash events.
+        return CabinetMotion(current).also { transition ->
+            transition.cues.clear()
+            transition.cues.addAll(cues)
+            transition.disconnected(now)
+        }
+    }
+
+    @Synchronized
+    fun resumeFromStandby(now: Long, connected: Boolean) {
+        cues.clear()
+        cues.add(Cue(CabinetClip.WAITING, now))
+        if (connected) {
+            connecting(now)
+            load(now)
+        }
+    }
+
+    @Synchronized
     fun sample(now: Long, animate: Boolean = true): Pair<CabinetFrame, Boolean> {
         trim(now)
         val cue = if (animate) cues.first() else cues.last()
